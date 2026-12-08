@@ -3,6 +3,7 @@ use super::{
     operation_log::{OPERATION_FENCE_PREFIX, marker_digest},
     *,
 };
+use crate::digest::sha256_id;
 
 /// Validate an existing TaskChampion root without opening it read-write.
 ///
@@ -191,7 +192,7 @@ impl Tracker {
     }
 
     pub fn schema_fingerprint() -> String {
-        format!("sha256:{:x}", Sha256::digest(SCHEMA_FINGERPRINT.as_bytes()))
+        sha256_id(SCHEMA_FINGERPRINT)
     }
 
     /// Return the fingerprint of the Tracker wire/storage contract. This is

@@ -1,5 +1,6 @@
 //! Worker-only Issue Gateway facade.
 
+use crate::digest::hex;
 use crate::{
     manager::repository::{
         AWAITING_REVIEW_REPLAY_METHOD, AWAITING_REVIEW_REPLAY_SCHEMA, GatewayReplayDecision,
@@ -395,15 +396,10 @@ impl GrpcServer {
                 // Nothing has reached the Manager yet. Release the
                 // reservation and keep the capability so the identical
                 // request can be retried instead of entering recovery.
-                return Err(
-                    match self.discard_gateway_replay_reservation(&replay).await {
-                        Ok(()) => error,
-                        Err(discard_error) => discard_error,
-                    },
-                );
+                return Err(self.discard_reservation_then(&replay, error).await);
             }
         };
-        match self
+        let result = self
             .dispatch_awaiting_review(
                 &request,
                 &replay,
@@ -412,21 +408,32 @@ impl GrpcServer {
                 capability,
                 &store,
             )
+            .await;
+        self.finish_capability_dispatch(&replay, &request.capability_id, result)
             .await
-        {
+    }
+
+    /// Completes a one-time capability write that reached the Manager. The
+    /// capability is consumed on success and also when the outcome is unknown:
+    /// delivery may have committed before the response was lost, so it must
+    /// not authorize another mutation against an unknown result.
+    async fn finish_capability_dispatch<T: Message>(
+        &self,
+        replay: &GatewayReplayContext,
+        capability_id: &str,
+        result: Result<T, rpc_v1::IssueGatewayError>,
+    ) -> Result<T, rpc_v1::IssueGatewayError> {
+        match result {
             Ok(value) => {
-                self.capabilities().remove(&request.capability_id);
-                self.complete_gateway_replay(&replay, &value).await?;
+                self.capabilities().remove(capability_id);
+                self.complete_gateway_replay(replay, &value).await?;
                 Ok(value)
             }
             Err(error) => {
-                if matches!(error.code.as_str(), "unavailable" | "unconfirmed") {
-                    // Delivery may have committed before the response was
-                    // lost. Do not let this one-time in-memory capability
-                    // authorize another mutation against an unknown result.
-                    self.capabilities().remove(&request.capability_id);
+                if !should_discard_gateway_replay_reservation(&error) {
+                    self.capabilities().remove(capability_id);
                 }
-                Err(self.gateway_replay_rejection(&replay, error).await)
+                Err(self.gateway_replay_rejection(replay, error).await)
             }
         }
     }
@@ -479,25 +486,111 @@ impl GrpcServer {
             )
             .await
             .map_err(|_| gateway_error("unavailable", "gateway operation is unavailable"))?;
-        match manager_result.outcome {
-            Some(manager_v1::transition_issue_result::Outcome::Success(mutation)) => {
-                let revision = issue_revision(&mutation, &request.issue_id).ok_or_else(|| {
-                    gateway_error("unconfirmed", "mutation did not return an issue revision")
-                })?;
-                Ok(awaiting_review_receipt(
-                    &request.issue_id,
-                    revision,
-                    completion,
-                ))
-            }
-            Some(manager_v1::transition_issue_result::Outcome::Error(error)) => {
-                Err(manager_gateway_error(error))
-            }
-            None => Err(gateway_error(
-                "unconfirmed",
-                "awaiting-review completion returned no outcome",
-            )),
+        let revision = transition_revision(
+            manager_result,
+            &request.issue_id,
+            "awaiting-review completion returned no outcome",
+        )?;
+        Ok(awaiting_review_receipt(
+            &request.issue_id,
+            revision,
+            completion,
+        ))
+    }
+
+    async fn block_for_input_outcome(
+        &self,
+        request: rpc_v1::IssueGatewayBlockForInputRequest,
+    ) -> Result<rpc_v1::IssueGatewayMutation, rpc_v1::IssueGatewayError> {
+        require_non_empty(&request.idempotency_key, "idempotency_key")?;
+        require_non_empty(&request.issue_id, "issue_id")?;
+        let expected_revision = require_revision(request.expected_revision)?;
+        let question = request
+            .question
+            .as_ref()
+            .ok_or_else(|| gateway_error("invalid_argument", "question is required"))?;
+        // Validate before reserving replay or touching the capability so a
+        // malformed question can be corrected and resent.
+        crate::tracker::human_input::validate_question(question)
+            .map_err(|error| gateway_error("invalid_argument", error.to_string()))?;
+        let replay =
+            GatewayReplayContext::from_request("block_for_input", &request, MUTATION_REPLAY_SCHEMA);
+        if let Some(value) = self
+            .reserve_gateway_replay::<rpc_v1::IssueGatewayMutation>(&replay)
+            .await?
+        {
+            return Ok(value);
         }
+        let (capability, store) = match self.prepare_block_for_input(&request).await {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                // Nothing has reached the Manager yet. Release the reservation
+                // and keep the capability so the identical request can be
+                // retried instead of being reported as unconfirmed.
+                return Err(self.discard_reservation_then(&replay, error).await);
+            }
+        };
+        let result = self
+            .dispatch_block_for_input(&request, expected_revision, question, capability, &store)
+            .await;
+        self.finish_capability_dispatch(&replay, &request.capability_id, result)
+            .await
+    }
+
+    async fn prepare_block_for_input(
+        &self,
+        request: &rpc_v1::IssueGatewayBlockForInputRequest,
+    ) -> Result<(LeaseCapability, manager_v1::ManagerReadContext), rpc_v1::IssueGatewayError> {
+        let capability = capability_for(
+            self.capabilities(),
+            &request.capability_id,
+            &request.issue_id,
+        )?;
+        let store = self.store_context().await?;
+        let current_issue = self.current_issue(&store, &request.issue_id).await?;
+        if current_issue.state == v1::IssueState::Blocked as i32 {
+            return Err(issue_blocked_error());
+        }
+        Ok((capability, store))
+    }
+
+    async fn dispatch_block_for_input(
+        &self,
+        request: &rpc_v1::IssueGatewayBlockForInputRequest,
+        expected_revision: u64,
+        question: &v1::HumanInputQuestion,
+        capability: LeaseCapability,
+        store: &manager_v1::ManagerReadContext,
+    ) -> Result<rpc_v1::IssueGatewayMutation, rpc_v1::IssueGatewayError> {
+        let result = self
+            .dispatch_manager_for_bound_gateway::<_, manager_v1::TransitionIssueResult>(
+                "manager_transition_issue",
+                manager_v1::TransitionIssueArgs {
+                    context: Some(gateway_issue_write_context(
+                        store,
+                        "manager_transition_issue",
+                        &request.issue_id,
+                        &request.idempotency_key,
+                    )),
+                    issue_id: request.issue_id.clone(),
+                    expected_revision: Some(expected_revision),
+                    target_state: v1::IssueState::Blocked as i32,
+                    lease_handle: Some(capability.handle),
+                    claim_revision: Some(capability.claim_revision),
+                    human_input_question: Some(question.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|_| gateway_error("unavailable", "gateway operation is unavailable"))?;
+        Ok(rpc_v1::IssueGatewayMutation {
+            issue_id: request.issue_id.clone(),
+            revision: transition_revision(
+                result,
+                &request.issue_id,
+                "human input wait returned no outcome",
+            )?,
+        })
     }
 
     #[cfg(test)]
@@ -538,6 +631,16 @@ impl GrpcServer {
         if !should_discard_gateway_replay_reservation(&error) {
             return error;
         }
+        self.discard_reservation_then(replay, error).await
+    }
+
+    /// Releases the replay reservation and returns `error`, or the discard
+    /// failure when the reservation cannot be released.
+    async fn discard_reservation_then(
+        &self,
+        replay: &GatewayReplayContext,
+        error: rpc_v1::IssueGatewayError,
+    ) -> rpc_v1::IssueGatewayError {
         match self.discard_gateway_replay_reservation(replay).await {
             Ok(()) => error,
             Err(discard_error) => discard_error,
@@ -584,6 +687,12 @@ impl GatewayReplayRequest for rpc_v1::IssueGatewayHeartbeatRequest {
     }
 }
 
+impl GatewayReplayRequest for rpc_v1::IssueGatewayBlockForInputRequest {
+    fn idempotency_key(&self) -> &str {
+        &self.idempotency_key
+    }
+}
+
 impl GatewayReplayRequest for rpc_v1::IssueGatewayTransitionRequest {
     fn idempotency_key(&self) -> &str {
         &self.idempotency_key
@@ -617,7 +726,7 @@ fn awaiting_review_request_digest(
         digest.update(u64::try_from(value.len()).unwrap_or(u64::MAX).to_be_bytes());
         digest.update(value);
     }
-    format!("sha256:{:x}", digest.finalize())
+    format!("sha256:{}", hex(digest.finalize()))
 }
 
 fn awaiting_review_receipt(
@@ -792,7 +901,7 @@ fn gateway_request_digest<T: Message>(method: &str, request: &T) -> String {
     digest.update(method.as_bytes());
     digest.update(b"\0");
     digest.update(request.encode_to_vec());
-    format!("sha256:{:x}", digest.finalize())
+    format!("sha256:{}", hex(digest.finalize()))
 }
 fn require_non_empty(value: &str, name: &str) -> Result<(), rpc_v1::IssueGatewayError> {
     if value.trim().is_empty() {
@@ -846,6 +955,31 @@ fn issue_revision(mutation: &manager_v1::ManagerMutation, issue_id: &str) -> Opt
         .iter()
         .find(|item| item.entity_id == issue_id)
         .map(|item| item.revision)
+}
+/// Revision of the transitioned Issue from a Manager transition result.
+fn transition_revision(
+    result: manager_v1::TransitionIssueResult,
+    issue_id: &str,
+    no_outcome: &str,
+) -> Result<u64, rpc_v1::IssueGatewayError> {
+    match result.outcome {
+        Some(manager_v1::transition_issue_result::Outcome::Success(mutation)) => {
+            issue_revision(&mutation, issue_id).ok_or_else(|| {
+                gateway_error("unconfirmed", "mutation did not return an issue revision")
+            })
+        }
+        Some(manager_v1::transition_issue_result::Outcome::Error(error)) => {
+            Err(manager_gateway_error(error))
+        }
+        None => Err(gateway_error("unconfirmed", no_outcome)),
+    }
+}
+fn success_response(value: rpc_v1::IssueGatewayMutation) -> rpc_v1::IssueGatewayMutationResponse {
+    rpc_v1::IssueGatewayMutationResponse {
+        outcome: Some(rpc_v1::issue_gateway_mutation_response::Outcome::Success(
+            value,
+        )),
+    }
 }
 fn error_response(error: rpc_v1::IssueGatewayError) -> rpc_v1::IssueGatewayMutationResponse {
     rpc_v1::IssueGatewayMutationResponse {
@@ -1306,6 +1440,18 @@ impl rpc_v1::issue_gateway_server::IssueGateway for GrpcServer {
             }
             Err(error) => error_response(self.gateway_replay_rejection(&replay, error).await),
         }))
+    }
+
+    async fn block_for_input(
+        &self,
+        request: Request<rpc_v1::IssueGatewayBlockForInputRequest>,
+    ) -> Result<Response<rpc_v1::IssueGatewayMutationResponse>, Status> {
+        Ok(Response::new(
+            match self.block_for_input_outcome(request.into_inner()).await {
+                Ok(value) => success_response(value),
+                Err(error) => error_response(error),
+            },
+        ))
     }
 
     async fn complete_execution_to_awaiting_review(

@@ -8,9 +8,9 @@
     clippy::needless_late_init
 )]
 
+use crate::digest::sha256_id;
 use prost::Message;
 use rusqlite::{OptionalExtension, params};
-use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     fs,
@@ -64,12 +64,7 @@ pub(crate) use storage::{ManagerStorage, ManagerStorageError};
 pub const MANAGER_CONTRACT_VERSION: &str = "issue-tracker-manager/v14";
 
 pub fn contract_fingerprint() -> String {
-    use sha2::{Digest, Sha256};
-
-    format!(
-        "sha256:{:x}",
-        Sha256::digest(MANAGER_CONTRACT_VERSION.as_bytes())
-    )
+    sha256_id(MANAGER_CONTRACT_VERSION)
 }
 
 /// Derive the stable identity pair used by the Manager and its paired
@@ -77,14 +72,8 @@ pub fn contract_fingerprint() -> String {
 /// that every bootstrap path (the primary server and the static runner)
 /// computes the same identity before opening either store.
 pub fn derive_store_identity_ids(root: &Path) -> (String, String) {
-    let root_id = format!(
-        "sha256:{:x}",
-        Sha256::digest(format!("issue-tracker-manager/root/v1:{}", root.display()).as_bytes())
-    );
-    let pair_id = format!(
-        "sha256:{:x}",
-        Sha256::digest(format!("issue-tracker-manager/pair/v1:{root_id}").as_bytes())
-    );
+    let root_id = sha256_id(format!("issue-tracker-manager/root/v1:{}", root.display()));
+    let pair_id = sha256_id(format!("issue-tracker-manager/pair/v1:{root_id}"));
     (root_id, pair_id)
 }
 
@@ -636,6 +625,7 @@ impl IssueTrackerManager {
                     pb::ManagerFeature::IssueAdminActions as i32,
                     pb::ManagerFeature::IssueOperationResolution as i32,
                     pb::ManagerFeature::OwnershipDiagnostics as i32,
+                    pb::ManagerFeature::IssueSortPriority as i32,
                 ];
                 if self.outbox_driver_active.load(Ordering::SeqCst) {
                     features.push(pb::ManagerFeature::DurableOperations as i32);
@@ -1399,11 +1389,11 @@ impl IssueTrackerManager {
         if method == "manager_transition_issue"
             && pb::TransitionIssueArgs::decode(payload)
                 .ok()
-                .is_some_and(|args| args.awaiting_review.is_some())
+                .is_some_and(|args| backend_dispatch::has_dedicated_transition_evidence(&args))
         {
-            // This dedicated transition's marker contains only immutable
-            // completion evidence and a redacted Issue snapshot; unlike other
-            // ownership operations it is safe for Gateway replay.
+            // These dedicated transitions' markers contain only immutable
+            // evidence or questions and a redacted Issue snapshot; unlike other
+            // ownership operations they are safe for Gateway replay.
             expected.result_replayable = true;
         }
         expected.contract_fingerprint = self
@@ -2239,7 +2229,7 @@ pub(crate) fn requires_capability_dispatch(method: &str, payload: &[u8]) -> bool
             pb::TransitionIssueArgs::decode(payload)
                 .ok()
                 .is_some_and(|args| {
-                    args.awaiting_review.is_some()
+                    backend_dispatch::has_dedicated_transition_evidence(&args)
                         || args.lease_handle.is_some_and(|handle| !handle.is_empty())
                 })
         }

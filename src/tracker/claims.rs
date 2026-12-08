@@ -84,6 +84,9 @@ impl Tracker {
             ));
         }
         let mut ops = Operations::new();
+        let mut metadata = metadata_from_task(&task)?;
+        human_input::record_claim(&mut metadata);
+        set_metadata(&mut task, &metadata, &mut ops)?;
         set(
             &mut task,
             STATE_KEY,

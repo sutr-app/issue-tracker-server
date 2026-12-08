@@ -305,15 +305,11 @@ impl Tracker {
                     v1::StateHistoryDetail {
                         old_state,
                         new_state: new_state.unwrap_or(v1::IssueState::Unspecified as i32),
-                        completion: record
-                            .get("completion")
-                            .cloned()
-                            .and_then(|value| serde_json::from_value(value).ok()),
-                        cancellation: record
-                            .get("cancellation")
-                            .cloned()
-                            .and_then(|value| serde_json::from_value(value).ok()),
+                        completion: history_field(&record, "completion"),
+                        cancellation: history_field(&record, "cancellation"),
                         awaiting_review,
+                        human_input_question: history_field(&record, "human_input_question"),
+                        human_input_answer: history_field(&record, "human_input_answer"),
                     },
                 ),
                 subject_detail,
@@ -688,4 +684,10 @@ async fn task_is_ready(
         .await?
         .ok_or(TrackerError::NotFound(issue.id))?;
     Ok(!task.is_blocked())
+}
+
+/// Decodes an optional history subject field without copying the stored JSON.
+/// Malformed values are omitted, matching the lenient legacy projection.
+fn history_field<T: serde::de::DeserializeOwned>(record: &Value, key: &str) -> Option<T> {
+    record.get(key).and_then(|value| T::deserialize(value).ok())
 }

@@ -1,3 +1,4 @@
+use crate::digest::sha256_id;
 use crate::manager::candidates::metadata_value;
 use crate::manager::extract_apply::{
     ApplyOutcome, ApplyRequest, ExtractCandidateInput, kind_name, request_digest,
@@ -10,7 +11,6 @@ use crate::manager::source_labels::{
 use crate::proto_types::{manager_v1, rpc_v1, v1};
 use crate::server::GrpcServer;
 use prost::Message;
-use sha2::{Digest, Sha256};
 use tonic::{Request, Response, Status};
 
 impl GrpcServer {
@@ -282,9 +282,8 @@ impl rpc_v1::issue_extract_server::IssueExtract for GrpcServer {
                 .allowed_messages
                 .into_iter()
                 .map(|message| {
-                    let calculated = (!message.content.is_empty()).then(|| {
-                        format!("sha256:{:x}", Sha256::digest(message.content.as_bytes()))
-                    });
+                    let calculated =
+                        (!message.content.is_empty()).then(|| sha256_id(message.content));
                     match (calculated, message.content_digest) {
                         (Some(calculated), supplied)
                             if !supplied.is_empty() && supplied != calculated =>

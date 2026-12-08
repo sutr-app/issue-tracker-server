@@ -5,6 +5,7 @@
 //! dedicated modules.
 
 pub mod app;
+mod digest;
 pub mod error;
 pub mod extract;
 pub mod gateway;
@@ -19,7 +20,7 @@ pub mod v1;
 pub use app::{AppModule, AppResources};
 pub use error::TrackerError;
 pub use manager::{IssueTrackerManager, ManagerConfig, ManagerConfigError};
-pub use model::{ExportBundle, Issue, IssueRelation, IssueState, RelationKind};
+pub use model::{ExecutionCounters, ExportBundle, Issue, IssueRelation, IssueState, RelationKind};
 pub use tracker::{Tracker, config::RunnerConfig, outbox_driver::OutboxDriver};
 
 #[cfg(test)]

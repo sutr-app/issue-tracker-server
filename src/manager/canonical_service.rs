@@ -12,6 +12,7 @@ use super::{
         self, CanonicalIssueState, ConfirmationStatus, CreationBasis, ReadyFacts, SyncOperation,
     },
 };
+use crate::digest::sha256_hex;
 
 pub(crate) use super::pagination::{composite_generation, composite_snapshot_id};
 use crate::{
@@ -19,7 +20,6 @@ use crate::{
     tracker::{Tracker, conversion::issue_proto},
 };
 use prost::Message;
-use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     time::{SystemTime, UNIX_EPOCH},
@@ -428,17 +428,9 @@ fn filter_and_sort_views(
             && view_matches_sync_filter(view, args.sync_filter.as_ref())
     });
     match v1::IssueSort::try_from(args.sort).unwrap_or(v1::IssueSort::Unspecified) {
-        v1::IssueSort::UpdatedDesc => views.sort_by_key(|view| {
-            (
-                std::cmp::Reverse(
-                    view.issue
-                        .as_ref()
-                        .and_then(|issue| issue.updated_at.as_ref())
-                        .map_or(i64::MIN, |instant| instant.unix_epoch_millis),
-                ),
-                issue_id_of(view),
-            )
-        }),
+        v1::IssueSort::UpdatedDesc => {
+            views.sort_by_key(|view| (std::cmp::Reverse(updated_millis(view)), issue_id_of(view)))
+        }
         v1::IssueSort::CreatedDesc => views.sort_by_key(|view| {
             (
                 std::cmp::Reverse(
@@ -459,11 +451,35 @@ fn filter_and_sort_views(
                 issue_id_of(view),
             )
         }),
+        v1::IssueSort::PriorityDesc => views.sort_by_key(|view| {
+            (
+                priority_rank(view.issue.as_ref().map_or(0, |issue| issue.priority)),
+                std::cmp::Reverse(updated_millis(view)),
+                issue_id_of(view),
+            )
+        }),
         v1::IssueSort::CanonicalReady | v1::IssueSort::Unspecified => {
             views.sort_by_key(issue_id_of);
         }
     }
     views
+}
+
+/// P0 to P4 rank by their enum values, which already ascend from the highest
+/// priority; unspecified and unknown priorities sort after every known one.
+fn priority_rank(priority: i32) -> i32 {
+    match v1::IssuePriority::try_from(priority) {
+        Ok(v1::IssuePriority::Unspecified) | Err(_) => i32::MAX,
+        Ok(known) => known as i32,
+    }
+}
+
+/// A missing update time sorts as the oldest.
+fn updated_millis(view: &pb::IssueWithSync) -> i64 {
+    view.issue
+        .as_ref()
+        .and_then(|issue| issue.updated_at.as_ref())
+        .map_or(i64::MIN, |instant| instant.unix_epoch_millis)
 }
 
 fn issue_id_of(view: &pb::IssueWithSync) -> String {
@@ -539,6 +555,7 @@ fn issue_order_fingerprint(sort: i32) -> &'static str {
         v1::IssueSort::UpdatedDesc => "updated-desc",
         v1::IssueSort::CreatedDesc => "created-desc",
         v1::IssueSort::CreatedAsc => "created-asc",
+        v1::IssueSort::PriorityDesc => "priority-desc",
         v1::IssueSort::CanonicalReady | v1::IssueSort::Unspecified => "issue-id",
     }
 }
@@ -554,19 +571,16 @@ fn list_query_fingerprint(args: &pb::ListIssuesWithSyncArgs) -> String {
         .as_ref()
         .map(Message::encode_to_vec)
         .unwrap_or_default();
-    format!(
-        "{:x}",
-        Sha256::digest(
-            [
-                b"list-issues-with-sync\0".as_slice(),
-                args.sort.to_string().as_bytes(),
-                b"\0",
-                issue_filter.as_slice(),
-                b"\0",
-                sync_filter.as_slice(),
-            ]
-            .concat()
-        )
+    sha256_hex(
+        [
+            b"list-issues-with-sync\0".as_slice(),
+            args.sort.to_string().as_bytes(),
+            b"\0",
+            issue_filter.as_slice(),
+            b"\0",
+            sync_filter.as_slice(),
+        ]
+        .concat(),
     )
 }
 
@@ -842,6 +856,53 @@ mod tests {
 
         assert_eq!(values, vec![newest, oldest]);
         assert_eq!((start, end, has_more), (0, 1, true));
+    }
+
+    #[test]
+    fn priority_sort_orders_by_priority_then_most_recent_update_then_issue_id() {
+        let prioritized = |id: &str, updated: u64, priority: i32| {
+            let mut value = issue(id, updated, id);
+            value.priority = priority;
+            view(value, pb::SyncState::Confirmed, true)
+        };
+        use v1::IssuePriority::{P0, P2, P4, Unspecified};
+        let p2_older = prioritized("issue-a", 1, P2 as i32);
+        let p0 = prioritized("issue-b", 2, P0 as i32);
+        let unspecified = prioritized("issue-c", 9, Unspecified as i32);
+        let p2_newer = prioritized("issue-d", 5, P2 as i32);
+        let p4 = prioritized("issue-e", 3, P4 as i32);
+        let p2_newer_tie = prioritized("issue-f", 5, P2 as i32);
+        let unknown = prioritized("issue-g", 10, 99);
+        let args = pb::ListIssuesWithSyncArgs {
+            sort: v1::IssueSort::PriorityDesc as i32,
+            ..Default::default()
+        };
+
+        let values = filter_and_sort_views(
+            vec![
+                p2_newer_tie.clone(),
+                unknown.clone(),
+                unspecified.clone(),
+                p2_older.clone(),
+                p4.clone(),
+                p0.clone(),
+                p2_newer.clone(),
+            ],
+            &args,
+        );
+
+        assert_eq!(
+            values,
+            vec![
+                p0,
+                p2_newer,
+                p2_newer_tie,
+                p2_older,
+                p4,
+                unknown,
+                unspecified
+            ]
+        );
     }
 
     #[test]

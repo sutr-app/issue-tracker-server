@@ -6,6 +6,7 @@ use super::super::{
     pagination::{filter_issues, page_issues, page_snapshot, page_window},
     *,
 };
+use crate::digest::sha256_hex;
 use std::collections::HashSet;
 
 pub(crate) async fn dispatch(
@@ -29,7 +30,7 @@ pub(crate) async fn dispatch(
                         contract_fingerprint: contract_fingerprint(),
                         storage_schema_version: MAPPING_SCHEMA_VERSION.into(),
                         storage_schema_fingerprint: Tracker::schema_fingerprint(),
-                        taskchampion_version: "3.1.0".into(),
+                        taskchampion_version: TASKCHAMPION_VERSION.into(),
                         method_keys,
                         health: v1::HealthStatus::Ready as i32,
                     },
@@ -59,7 +60,7 @@ pub(crate) async fn dispatch(
                 let filter_digest = request
                     .filter
                     .as_ref()
-                    .map(|filter| format!("{:x}", Sha256::digest(filter.encode_to_vec())))
+                    .map(|filter| sha256_hex(filter.encode_to_vec()))
                     .unwrap_or_default();
                 let query_fingerprint = marker_digest(&[
                     "list_issues",
@@ -90,7 +91,7 @@ pub(crate) async fn dispatch(
                 let filter_digest = request
                     .filter
                     .as_ref()
-                    .map(|filter| format!("{:x}", Sha256::digest(filter.encode_to_vec())))
+                    .map(|filter| sha256_hex(filter.encode_to_vec()))
                     .unwrap_or_default();
                 let query_fingerprint = marker_digest(&["list_ready_issues", &filter_digest]);
                 page_issues(

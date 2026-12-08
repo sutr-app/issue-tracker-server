@@ -511,6 +511,7 @@ impl Tracker {
             .map_err(|error| {
                 TrackerError::InvalidState(format!("source evidence encode failed: {error}"))
             })?,
+            ..Default::default()
         };
         set_metadata(&mut task, &metadata, &mut ops)?;
         set(&mut task, STATE_KEY, state.as_str(), &mut ops)?;
@@ -886,7 +887,14 @@ impl Tracker {
         metadata.updated_at = timestamp;
         if let Some(state) = target_state {
             let state = issue_state_from_proto(state)?;
-            apply_current_state(&mut task, &mut metadata, state, timestamp, &mut ops)?;
+            apply_current_state(
+                &mut task,
+                &mut metadata,
+                old_state,
+                state,
+                timestamp,
+                &mut ops,
+            )?;
             if state == IssueState::Canceled
                 || (old_state == IssueState::Canceled && state == IssueState::Open)
             {
@@ -1389,7 +1397,14 @@ impl Tracker {
         let timestamp = now();
         let mut ops = Operations::new();
         metadata.updated_at = timestamp;
-        apply_current_state(&mut task, &mut metadata, state, timestamp, &mut ops)?;
+        apply_current_state(
+            &mut task,
+            &mut metadata,
+            old_state,
+            state,
+            timestamp,
+            &mut ops,
+        )?;
         clear_active_claim(&mut task, &mut ops)?;
         set_metadata(&mut task, &metadata, &mut ops)?;
         set(
@@ -1612,18 +1627,122 @@ impl Tracker {
             TrackerError::InvalidState(format!("awaiting-review report encode failed: {error}"))
         })?;
 
+        // Built before taking the replica lock: the completion may be large.
+        let mut latest = human_input::latest_awaiting_review(completion, 0);
+
+        self.commit_claimed_handoff(
+            ClaimedHandoff {
+                id,
+                expected_revision,
+                operation_id,
+                lease_handle,
+                claim_revision,
+                actor: &actor,
+                session_id,
+                correlation_id,
+                digest: &digest,
+                target_state: IssueState::AwaitingReview,
+                reason: Some(AWAITING_REVIEW_REASON),
+                subject: ("awaiting_review", completion_value),
+                not_in_progress: "only an in_progress issue can enter awaiting_review",
+            },
+            |metadata, timestamp| {
+                latest.entered_at = Some(crate::tracker::conversion::instant(timestamp));
+                metadata.latest_awaiting_review = Some(latest);
+            },
+        )
+        .await
+    }
+
+    /// Atomically moves a claimed IN_PROGRESS Issue into a human-input wait:
+    /// BLOCKED with the question recorded and the whole claim released. Like
+    /// AWAITING_REVIEW this is reachable only from the bound Gateway
+    /// capability dispatcher, so the wait marker cannot be forged through the
+    /// generic transition.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn block_issue_for_input(
+        &self,
+        id: Uuid,
+        expected_revision: u64,
+        operation_id: &str,
+        lease_handle: Option<&str>,
+        claim_revision: Option<u64>,
+        actor: impl Into<ActorIdentity>,
+        session_id: Option<&str>,
+        correlation_id: &str,
+        question: &v1::HumanInputQuestion,
+    ) -> Result<(), TrackerError> {
+        self.ensure_healthy()?;
+        let _admission = self.admission.read().await;
+        let actor = actor.into();
+        if operation_id.trim().is_empty() {
+            return Err(TrackerError::InvalidState(
+                "downstream operation id is required".into(),
+            ));
+        }
+        human_input::validate_question(question)?;
+        reject_secret([
+            operation_id,
+            actor.actor_id(),
+            session_id.unwrap_or_default(),
+            correlation_id,
+        ])?;
+        let question_value = serde_json::to_value(question)
+            .map_err(|error| TrackerError::InvalidState(error.to_string()))?;
+        // The one-time lease handle is omitted so the committed operation
+        // replays after its capability was consumed.
+        let digest = marker_digest(&[
+            "block_issue_for_input",
+            id.to_string().as_str(),
+            &expected_revision.to_string(),
+            actor.actor_id(),
+            session_id.unwrap_or_default(),
+            correlation_id,
+            &question_value.to_string(),
+        ]);
+
+        self.commit_claimed_handoff(
+            ClaimedHandoff {
+                id,
+                expected_revision,
+                operation_id,
+                lease_handle,
+                claim_revision,
+                actor: &actor,
+                session_id,
+                correlation_id,
+                digest: &digest,
+                target_state: IssueState::Blocked,
+                reason: None,
+                subject: ("human_input_question", question_value),
+                not_in_progress: "only an in_progress issue can wait for human input",
+            },
+            |metadata, timestamp| human_input::record_question(metadata, question, timestamp),
+        )
+        .await
+    }
+
+    /// Commits a Gateway-only transition out of a claimed IN_PROGRESS run.
+    /// State, metadata, revision, history with its subject, operation marker,
+    /// and all four persisted lease attributes share one TaskChampion commit,
+    /// so a crash can never leave the target state with a live claim.
+    async fn commit_claimed_handoff(
+        &self,
+        handoff: ClaimedHandoff<'_>,
+        update_metadata: impl FnOnce(&mut IssueMetadata, u64),
+    ) -> Result<(), TrackerError> {
         let mut replica = self.inner.lock().await;
         let mut task = replica
-            .get_task(id)
+            .get_task(handoff.id)
             .await?
-            .ok_or(TrackerError::NotFound(id))?;
-        if operation_replayed(&task, operation_id, &digest)? {
+            .ok_or(TrackerError::NotFound(handoff.id))?;
+        if operation_replayed(&task, handoff.operation_id, handoff.digest)? {
             return Ok(());
         }
         let current_revision = revision(&task)?;
-        if current_revision != expected_revision {
+        if current_revision != handoff.expected_revision {
             return Err(TrackerError::RevisionConflict {
-                expected: expected_revision,
+                expected: handoff.expected_revision,
                 actual: current_revision,
             });
         }
@@ -1631,28 +1750,34 @@ impl Tracker {
             IssueState::parse(task.get_user_defined_attribute(STATE_KEY).unwrap_or("open"))?;
         if old_state != IssueState::InProgress {
             return Err(TrackerError::InvalidStateTransition(
-                "only an in_progress issue can enter awaiting_review".into(),
+                handoff.not_in_progress.into(),
             ));
         }
-        let lease_handle = lease_handle.ok_or_else(|| invalid_lease_error(&task))?;
-        validate_active_claim(&task, expected_revision, claim_revision, lease_handle)?;
+        let lease_handle = handoff
+            .lease_handle
+            .ok_or_else(|| invalid_lease_error(&task))?;
+        validate_active_claim(
+            &task,
+            handoff.expected_revision,
+            handoff.claim_revision,
+            lease_handle,
+        )?;
 
         let timestamp = now();
-        let mut operations = Operations::new();
+        let mut ops = Operations::new();
         let mut metadata = metadata_from_task(&task)?;
         metadata.updated_at = timestamp;
         apply_current_state(
             &mut task,
             &mut metadata,
-            IssueState::AwaitingReview,
+            old_state,
+            handoff.target_state,
             timestamp,
-            &mut operations,
+            &mut ops,
         )?;
-        // State, history/evidence, revision, operation marker, and all four
-        // persisted lease attributes share this one TaskChampion Operations
-        // commit. Awaiting review is nonterminal, but is deliberately unclaimed.
-        clear_active_claim(&mut task, &mut operations)?;
-        set_metadata(&mut task, &metadata, &mut operations)?;
+        update_metadata(&mut metadata, timestamp);
+        clear_active_claim(&mut task, &mut ops)?;
+        set_metadata(&mut task, &metadata, &mut ops)?;
         let resulting_revision = current_revision
             .checked_add(1)
             .ok_or_else(|| TrackerError::InvalidState("revision overflow".into()))?;
@@ -1660,30 +1785,35 @@ impl Tracker {
             &mut task,
             REVISION_KEY,
             &resulting_revision.to_string(),
-            &mut operations,
+            &mut ops,
         )?;
         set_history_with_context(
             &mut task,
-            operation_id,
+            handoff.operation_id,
             "transition",
             resulting_revision,
-            &digest,
-            &actor,
-            correlation_id,
+            handoff.digest,
+            handoff.actor,
+            handoff.correlation_id,
             Some(old_state.as_str()),
-            Some(IssueState::AwaitingReview.as_str()),
-            Some(AWAITING_REVIEW_REASON),
-            &mut operations,
+            Some(handoff.target_state.as_str()),
+            handoff.reason,
+            &mut ops,
         )?;
-        set_history_session(&mut task, operation_id, session_id, &mut operations)?;
+        set_history_session(
+            &mut task,
+            handoff.operation_id,
+            handoff.session_id,
+            &mut ops,
+        )?;
         set_history_subject_fields(
             &mut task,
-            operation_id,
-            &[("awaiting_review", completion_value)],
-            &mut operations,
+            handoff.operation_id,
+            &[handoff.subject],
+            &mut ops,
         )?;
-        set_marker(&mut task, operation_id, &digest, &mut operations)?;
-        replica.commit_operations(operations).await?;
+        set_marker(&mut task, handoff.operation_id, handoff.digest, &mut ops)?;
+        replica.commit_operations(ops).await?;
         self.advance_read_generation();
         Ok(())
     }
@@ -1828,6 +1958,7 @@ impl Tracker {
             operation_id,
             None,
             None,
+            None,
         )
         .await
     }
@@ -1846,6 +1977,7 @@ impl Tracker {
         correlation_id: &str,
         reason: Option<&str>,
         terminal_report: Option<&v1::transition_issue_args::TerminalReport>,
+        human_input_answer: Option<&v1::HumanInputAnswer>,
     ) -> Result<Issue, TrackerError> {
         self.ensure_healthy()?;
         let _admission = self.admission.read().await;
@@ -1860,6 +1992,13 @@ impl Tracker {
         {
             reject_completion_report_secrets(report)?;
         }
+        if let Some(answer) = human_input_answer {
+            human_input::validate_answer(answer)?;
+        }
+        let answer_value = human_input_answer
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|error| TrackerError::InvalidState(error.to_string()))?;
         let mut replica = self.inner.lock().await;
         let mut task = replica
             .get_task(id)
@@ -1879,6 +2018,16 @@ impl Tracker {
             session_id.unwrap_or_default(),
             terminal_report_json.as_str(),
         ]);
+        // Appended only when present so digests of operations recorded before
+        // answers existed stay unchanged.
+        let transition_digest = match answer_value.as_ref() {
+            Some(answer) => marker_digest(&[
+                &transition_digest,
+                "human_input_answer",
+                &answer.to_string(),
+            ]),
+            None => transition_digest,
+        };
         if operation_replayed(&task, operation_id, &transition_digest)? {
             return self.issue_from_task(&task);
         }
@@ -1942,8 +2091,23 @@ impl Tracker {
         let mut ops = Operations::new();
         let mut metadata = metadata_from_task(&task)?;
         let timestamp = now();
+        human_input::admit_answer(
+            &mut metadata,
+            old_state,
+            state,
+            human_input_answer,
+            actor.actor_id(),
+            timestamp,
+        )?;
         metadata.updated_at = timestamp;
-        apply_current_state(&mut task, &mut metadata, state, timestamp, &mut ops)?;
+        apply_current_state(
+            &mut task,
+            &mut metadata,
+            old_state,
+            state,
+            timestamp,
+            &mut ops,
+        )?;
         if lifecycle::is_terminal(state)
             || (old_state == IssueState::Canceled && state == IssueState::Open)
         {
@@ -1997,6 +2161,14 @@ impl Tracker {
             }
             None => {}
         }
+        if let Some(answer) = answer_value {
+            set_history_subject_fields(
+                &mut task,
+                operation_id,
+                &[("human_input_answer", answer)],
+                &mut ops,
+            )?;
+        }
         set_marker(&mut task, operation_id, &transition_digest, &mut ops)?;
         replica.commit_operations(ops).await?;
         self.advance_read_generation();
@@ -2004,20 +2176,36 @@ impl Tracker {
     }
 }
 
+/// Inputs of a Gateway-only transition that ends a claimed run.
+struct ClaimedHandoff<'a> {
+    id: Uuid,
+    expected_revision: u64,
+    operation_id: &'a str,
+    lease_handle: Option<&'a str>,
+    claim_revision: Option<u64>,
+    actor: &'a ActorIdentity,
+    session_id: Option<&'a str>,
+    correlation_id: &'a str,
+    digest: &'a str,
+    target_state: IssueState,
+    reason: Option<&'a str>,
+    /// History subject field recording the evidence or question.
+    subject: (&'a str, Value),
+    not_in_progress: &'a str,
+}
+
 // Completion evidence is copied into both history and the replayable marker,
 // so every free-form field is bounded independently of transport limits.
-const MAX_AWAITING_REVIEW_RUN_ID_BYTES: usize = 256;
+pub(crate) const MAX_RUN_ID_BYTES: usize = 256;
 const MAX_AWAITING_REVIEW_REFERENCES: usize = 1_000;
 const MAX_AWAITING_REVIEW_REFERENCE_BYTES: usize = 2_048;
 const MAX_AWAITING_REVIEW_EVIDENCE: usize = 1_000;
-const MAX_AWAITING_REVIEW_TEXT_BYTES: usize = 16 * 1024;
+pub(crate) const MAX_FREE_TEXT_BYTES: usize = 16 * 1024;
 
 fn validate_awaiting_review_completion(
     completion: &v1::AwaitingReviewCompletion,
 ) -> Result<(), TrackerError> {
-    if blank_or_control(&completion.run_id)
-        || completion.run_id.len() > MAX_AWAITING_REVIEW_RUN_ID_BYTES
-    {
+    if blank_or_control(&completion.run_id) || completion.run_id.len() > MAX_RUN_ID_BYTES {
         return Err(TrackerError::InvalidState(
             "awaiting_review run_id is invalid".into(),
         ));
@@ -2109,10 +2297,12 @@ fn issue_state_from_proto(state: v1::IssueState) -> Result<IssueState, TrackerEr
 fn apply_current_state(
     task: &mut taskchampion::Task,
     metadata: &mut IssueMetadata,
+    old_state: IssueState,
     state: IssueState,
     timestamp: u64,
     ops: &mut Operations,
 ) -> Result<(), TrackerError> {
+    human_input::apply_state_change(metadata, old_state, state, timestamp);
     metadata.completed_at = lifecycle::is_terminal(state).then_some(timestamp);
     set(task, STATE_KEY, state.as_str(), ops)?;
     task.set_status(state.native_status(), ops)?;
@@ -2320,10 +2510,10 @@ fn json_str<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value.get(key).and_then(Value::as_str)
 }
 
-fn blank_or_control(value: &str) -> bool {
+pub(crate) fn blank_or_control(value: &str) -> bool {
     value.trim().is_empty() || value.chars().any(char::is_control)
 }
 
 fn bounded_text(value: &str) -> bool {
-    !blank_or_control(value) && value.len() <= MAX_AWAITING_REVIEW_TEXT_BYTES
+    !blank_or_control(value) && value.len() <= MAX_FREE_TEXT_BYTES
 }

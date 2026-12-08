@@ -1,7 +1,7 @@
 use command_utils::protobuf::ProtobufDescriptor;
 
 pub(super) fn descriptor(proto: &str) -> ProtobufDescriptor {
-    ProtobufDescriptor::new(&proto.to_owned()).expect("published proto must compile")
+    ProtobufDescriptor::new(proto).expect("published proto must compile")
 }
 
 pub(super) fn assert_primary_message(proto: &str, expected: &str) {

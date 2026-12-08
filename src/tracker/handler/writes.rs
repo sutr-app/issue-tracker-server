@@ -242,6 +242,7 @@ pub(crate) async fn dispatch(
                     &context.correlation_id,
                     (!context.reason.is_empty()).then_some(context.reason.as_str()),
                     request.terminal_report.as_ref(),
+                    request.human_input_answer.as_ref(),
                 )
                 .await;
             Ok(v1::TransitionIssueResult {

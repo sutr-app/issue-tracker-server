@@ -1,17 +1,23 @@
 //! Helpers shared by the tests that start the server binary.
 
+// Each test binary uses a different subset of these helpers.
+#![allow(dead_code)]
+
 use std::{
     fs,
     path::{Path, PathBuf},
     process::{Command, Output},
 };
 
-pub const USAGE: &str = "usage: issue-tracker-server --config <path>";
+pub mod server;
 
-/// Runs the server binary in `workspace` with the host's logging and OTLP
-/// settings removed, so only the workspace `.env` configures it.
-pub fn run_server(workspace: &Path, arguments: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_issue-tracker-server"))
+pub const USAGE: &str = "usage: issue-tracker-server --config <path> | --check-config <path>";
+
+/// The server binary in `workspace` with the host's logging and OTLP settings
+/// removed, so only the workspace `.env` configures it.
+pub fn server_command(workspace: &Path, arguments: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_issue-tracker-server"));
+    command
         .args(arguments)
         .current_dir(workspace)
         .env_remove("LOG_FILE_DIR")
@@ -21,7 +27,13 @@ pub fn run_server(workspace: &Path, arguments: &[&str]) -> Output {
         .env_remove("OTLP_HTTP_ADDR")
         .env_remove("OTLP_AUTH_TOKEN")
         .env_remove("OTLP_LOG_PROTOCOL")
-        .env_remove("OTLP_LOG_ENDPOINT")
+        .env_remove("OTLP_LOG_ENDPOINT");
+    command
+}
+
+/// Runs the server binary to completion; see [`server_command`].
+pub fn run_server(workspace: &Path, arguments: &[&str]) -> Output {
+    server_command(workspace, arguments)
         .output()
         .expect("start issue tracker server")
 }

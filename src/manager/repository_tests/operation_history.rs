@@ -1,9 +1,9 @@
 use super::*;
+use crate::digest::sha256_hex;
 use crate::manager::{
     canonical_service,
     pagination::{PageCursor, PageTokenCodec},
 };
-use sha2::{Digest, Sha256};
 
 #[test]
 fn manager_entity_lists_filter_and_paginate_at_a_generation_bound() {
@@ -736,17 +736,14 @@ fn operation_history_accepts_v1_only_during_compatibility_and_reissues_v2() {
     let context = initial.context.as_ref().expect("history context");
     let generation = storage.generation();
     let secret = canonical_service::list_page_token_secret(&storage);
-    let query_fingerprint = format!(
-        "{:x}",
-        Sha256::digest(
-            [
-                b"list-operation-history\0".as_slice(),
-                filter.encode_to_vec().as_slice(),
-                b"\0",
-                context.encode_to_vec().as_slice(),
-            ]
-            .concat(),
-        )
+    let query_fingerprint = sha256_hex(
+        [
+            b"list-operation-history\0".as_slice(),
+            filter.encode_to_vec().as_slice(),
+            b"\0",
+            context.encode_to_vec().as_slice(),
+        ]
+        .concat(),
     );
     let legacy = PageTokenCodec::new(secret).encode(&PageCursor {
         offset: 1,

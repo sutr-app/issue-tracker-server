@@ -8,7 +8,7 @@
 # determined, which cargo-about itself only warns about. Nothing is written
 # when it fails.
 #
-# Uses CARGO_ABOUT (as exported by install-cargo-about.sh) or the
+# Uses CARGO_ABOUT (as exported by the install-cargo-about action) or the
 # `cargo about` subcommand. ABOUT_CONFIG and ABOUT_MANIFEST override
 # about.toml and the server crate manifest (tests).
 set -euo pipefail

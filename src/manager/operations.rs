@@ -5,10 +5,10 @@
 //! external idempotency identity, the operation state machine, immutable
 //! mutation snapshots, and the classification of manager methods.
 
+use crate::digest::sha256_hex;
 use std::{collections::HashMap, fmt};
 
 use prost::Message;
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -233,8 +233,7 @@ pub fn check_idempotency(
 
 /// SHA-256 digest used for request and immutable snapshot identity.
 pub fn digest_bytes(value: &[u8]) -> String {
-    let digest = Sha256::digest(value);
-    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+    sha256_hex(value)
 }
 
 /// Input required to create a durable manager operation.
@@ -582,6 +581,10 @@ impl OperationHistoryResolution {
 /// Validates and normalizes a string that is safe to display in operation
 /// history. The caller must ensure that the value does not contain semantic
 /// secrets such as raw source or prompts before it reaches this boundary.
+/// Maximum length, in characters, of display-safe text without surrounding
+/// whitespace.
+pub const DISPLAY_SAFE_TEXT_MAX_CHARS: usize = 1_024;
+
 pub fn validate_display_safe_text(
     field: &'static str,
     value: Option<&str>,
@@ -593,7 +596,7 @@ pub fn validate_display_safe_text(
     if normalized.is_empty() {
         return Err(OperationError::InvalidDisplayText { field });
     }
-    if normalized.chars().count() > 1_024 {
+    if normalized.chars().count() > DISPLAY_SAFE_TEXT_MAX_CHARS {
         return Err(OperationError::DisplayTextTooLong { field });
     }
     if normalized.chars().any(char::is_control) {

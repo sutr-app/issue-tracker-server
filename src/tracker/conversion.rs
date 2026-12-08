@@ -163,6 +163,12 @@ pub(crate) fn issue_proto(issue: &Issue) -> v1::Issue {
             lease_expires_at: Some(instant(expires)),
             claim_revision: issue.revision,
         }),
+        human_input: issue.human_input.clone(),
+        execution: Some(super::human_input::execution_proto(
+            &issue.execution,
+            issue.created_at,
+        )),
+        latest_awaiting_review: issue.latest_awaiting_review.clone(),
     }
 }
 

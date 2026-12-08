@@ -9,6 +9,7 @@ pub(crate) mod conversion;
 pub(crate) mod dispatch;
 pub(crate) mod error_response;
 pub(crate) mod handler;
+pub(crate) mod human_input;
 pub(crate) mod issue_read;
 pub(crate) mod issue_write;
 pub(crate) mod lifecycle;
@@ -24,6 +25,7 @@ pub(crate) mod terminal_report;
 #[cfg(test)]
 pub(crate) mod tests;
 
+use crate::digest::sha256_hex;
 pub(crate) use crate::model::IssueMetadata;
 pub use crate::{
     error::TrackerError,
@@ -34,7 +36,6 @@ use crate::{proto_schema, v1};
 use fs2::FileExt;
 use prost::Message;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
     path::{Path, PathBuf},
@@ -65,7 +66,14 @@ const ISSUE_ENTITY: &str = "issue";
 // must be rejected rather than interpreted as a v7 root after an in-place
 // upgrade.
 const MAPPING_SCHEMA_VERSION: &str = "7";
+// The TaskChampion version in this identity names the release that defined
+// the on-disk storage format, not the linked release. Change it only when a
+// TaskChampion upgrade changes that format; otherwise existing roots would be
+// rejected although they remain readable.
 const SCHEMA_FINGERPRINT: &str = "lookback-issue-v7-taskchampion-3.1.0";
+/// Linked TaskChampion release reported by `GetContractInfo`; it must match
+/// the exact version pinned in the workspace manifest.
+const TASKCHAMPION_VERSION: &str = "3.2.0";
 const PAGE_TOKEN_VERSION: &str = "v1";
 
 #[derive(Clone)]
@@ -142,7 +150,7 @@ fn generation_seed() -> u64 {
         .unwrap_or(1)
 }
 fn hash(value: &str) -> String {
-    format!("{:x}", Sha256::digest(value.as_bytes()))
+    sha256_hex(value)
 }
 
 /// Test-only escape hatch for constructing malformed persisted ownership

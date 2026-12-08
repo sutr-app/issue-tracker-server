@@ -1015,6 +1015,8 @@ enum ManagerFeature {
   MANAGER_FEATURE_ISSUE_ADMIN_ACTIONS = 5;
   MANAGER_FEATURE_ISSUE_OPERATION_RESOLUTION = 6;
   MANAGER_FEATURE_OWNERSHIP_DIAGNOSTICS = 7;
+  // ListIssuesWithSync accepts ISSUE_SORT_PRIORITY_DESC.
+  MANAGER_FEATURE_ISSUE_SORT_PRIORITY = 8;
 }
 // Condition preventing the manager from becoming ready.
 enum ActivationBlocker {

@@ -13,7 +13,7 @@ The listener address is configurable; its default is a loopback address. A proxy
 - **Safe updates**: Use revisions and operation IDs to safely handle retries and detect conflicts or relation cycles.
 - **Data portability**: Create validated SQLite backup artifacts and export issues, relations, and history as JSON.
 - **Manager integration**: When manager settings are supplied, use candidates, evidence, durable operations, an outbox, and delivery to an external backend. Call `manager_get_contract_info` to check availability and health.
-- **Listener surfaces**: When manager settings are supplied, the primary trusted-consumer listener exposes `ManagerConsumerService`, `ManagerTrustedReadService`, `IssueExtract`, `ManagerInfoService`, and `OutboxMaintenanceService`. `ManagerConsumerService` includes the trusted-consumer-only `UpdateCandidate`, `ListEvidence`, and `AddIssueRelation` operations. Each configured Gateway worker listener exposes `IssueGateway` only—`ListReady`, `Claim`, `Heartbeat`, `Release`, `Transition`, and `CompleteExecutionToAwaitingReview`—plus read-only `grpc.reflection.v1.ServerReflection` for that service's descriptor closure.
+- **Listener surfaces**: When manager settings are supplied, the primary trusted-consumer listener exposes `ManagerConsumerService`, `ManagerTrustedReadService`, `IssueExtract`, `ManagerInfoService`, and `OutboxMaintenanceService`. `ManagerConsumerService` includes the trusted-consumer-only `UpdateCandidate`, `ListEvidence`, and `AddIssueRelation` operations. Each configured Gateway worker listener exposes `IssueGateway` only—`ListReady`, `Claim`, `Heartbeat`, `Release`, `Transition`, `CompleteExecutionToAwaitingReview`, and `BlockForInput`—plus read-only `grpc.reflection.v1.ServerReflection` for that service's descriptor closure.
 - **IssueGateway**: A reduced surface available when manager settings are on. Callers do not send manager write context, actor fields, or lease handles. Create synthesizes evidence on the server; claim returns a process-local capability id. The contract lives in [`issue_gateway.proto`](protobuf/rpc/v1/issue_gateway.proto).
 - **IssueExtract**: When manager settings are on, evaluates the complete candidate input under a versioned structured policy. It records an immutable policy snapshot and truncation data in an ExtractionRun, and may register an `UNREVIEWED` issue. Disabled extraction returns a non-persistent skipped outcome. It does not run an LLM. The contract lives in [`issue_extract.proto`](protobuf/rpc/v1/issue_extract.proto).
 
@@ -53,6 +53,7 @@ The macOS binary is ad-hoc signed and not notarized. If a browser download is bl
    ```
 
 2. Create a TOML configuration file and run `issue-tracker-server --config <path>`. The default listener is `127.0.0.1:50051`.
+   To validate a configuration file without starting the server, run `issue-tracker-server --check-config <path>`. It runs the startup checks, prints `ok` and exits with 0, or prints the problem to stderr and exits with 1. It does not open, lock or create the data root, so it also works for the configuration of a running server. It does not check whether the listener ports are free or whether the stored data matches the configuration; startup still checks those.
    For file and OTLP logging configured through `.env`, see the [logging operations guide](docs/logging-operations.md).
 3. Call `GetContractInfo` through a gRPC client to verify the contract, then invoke purpose-specific RPCs such as `CreateIssue`, `ListIssues`, and `TransitionIssue`.
 4. To use manager features, configure `manager_settings`. The server keeps the ownership-maintenance and durable outbox worker resident; confirm that manager `GetContractInfo` reports `HEALTH_STATUS_HEALTHY` and `ACTIVATION_STATUS_READY` before issuing backend writes. `RunOutboxCycle` remains available for an explicit maintenance cycle.
@@ -95,6 +96,33 @@ Tracker root or roll an older binary back after `AWAITING_REVIEW` has been
 written; the retained v7 schema fingerprint is not a feature-negotiation token.
 Take a backup before the coordinated rollout.
 
+### Human-input wait
+
+A worker that needs a human decision calls `IssueGateway/BlockForInput` with
+its active capability, the latest revision, and a question (`kind`, a
+display-safe `summary` of up to 1,024 characters, an optional `detail` of up to
+16 KiB, and an optional `run_id`). The server moves the Issue from
+`IN_PROGRESS` to `BLOCKED`, records the question, and releases the whole claim
+in one commit, and the Issue's `human_input.waiting` becomes true. The
+capability is consumed on success and when the outcome is unknown after the
+request reached the Manager (earlier failures keep it); an
+identical retry in the same capability epoch returns the original result. A
+`BLOCKED` entered through the generic `Transition` keeps its claim and is not a
+human-input wait.
+
+A trusted consumer resumes the wait with `ManagerConsumerService.TransitionIssue`
+(`BLOCKED → OPEN`), optionally attaching `human_input_answer`. An answer is
+accepted only when resuming a human-input wait, and a `human_input_question`
+sent to the primary listener is rejected.
+
+Issues also report `execution` counters (`claim_count`, `review_return_count`,
+`counted_since`) and, while awaiting review, `latest_awaiting_review` with the
+latest completion. A claim increments `claim_count`; `BLOCKED → OPEN` and
+`CANCELED → OPEN` reset both counters; `AWAITING_REVIEW → OPEN` resets
+`claim_count` and increments `review_return_count`. A completion whose encoded
+size exceeds 256 KiB is reported only by run ID, commit ID, and time with
+`truncated` set; do not decide from a truncated value.
+
 ## Important notes
 
 - Use a dedicated directory for `data_root`. The same root cannot be written concurrently by another writer.
@@ -102,6 +130,7 @@ Take a backup before the coordinated rollout.
 - A `ClaimService` lease handle is returned only in a successful response. Do not expect to retrieve it again or reuse it through a retry. `IssueGateway/Claim` returns a capability id instead; that id is lost on process restart.
 - Backups create artifacts. The API returns artifact metadata, not artifact bytes, and does not restore a live root. For artifact storage and restoration through the Rust library API, see the [backup and restore guide](docs/backup-restore-operations.md).
 - Authentication, authorization, tenant isolation, and user confirmation are the responsibility of the proxy or consumer.
+- gRPC-Web on the primary listener (`[server.grpc_web]`, disabled by default) is meant for a single user's browser on a loopback address. It restricts the `Host` and `Origin` headers of HTTP/1.x requests but does not authenticate callers, so do not use it in place of authentication. See [listener exposure](docs/grpc-server-spec.md#primary-listener-の-grpc-web) for the settings.
 
 ## API reference
 

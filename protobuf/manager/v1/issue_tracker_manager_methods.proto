@@ -375,6 +375,10 @@ message ListIssuesWithSyncArgs {
   PageRequest page = 2;
   issue_tracker.v1.IssueFilter issue_filter = 3;
   IssueWithSyncFilter sync_filter = 4;
+  // Every ordering ends with the Issue ID, so it is total and continuation
+  // tokens stay stable; a token is bound to its ordering. Servers without
+  // MANAGER_FEATURE_ISSUE_SORT_PRIORITY treat ISSUE_SORT_PRIORITY_DESC as
+  // unspecified, so check the feature before sending it.
   issue_tracker.v1.IssueSort sort = 5;
 }
 // Returns a page of Issues with sync information or an error.
@@ -539,6 +543,11 @@ message TransitionIssueArgs {
   // Present only for the dedicated completion-to-review path. Generic worker
   // Transition requests never carry this evidence envelope.
   issue_tracker.v1.AwaitingReviewCompletion awaiting_review = 10;
+  // Present only for the dedicated Gateway human-input wait path; requests
+  // from other listeners carrying it are rejected.
+  issue_tracker.v1.HumanInputQuestion human_input_question = 11;
+  // Allowed only when resuming a human-input wait to the open state.
+  issue_tracker.v1.HumanInputAnswer human_input_answer = 12;
 }
 // Returns the resulting issue-transition mutation or an error.
 message TransitionIssueResult {

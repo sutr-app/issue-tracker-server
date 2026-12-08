@@ -1,5 +1,6 @@
 //! Local-only tonic server composition and transport-independent application service.
 
+use crate::digest::hex;
 use crate::manager::gateway::ManagerRepository as _;
 #[cfg(test)]
 use crate::manager::repository::OwnershipRecoveryState;
@@ -38,6 +39,10 @@ use tokio::time::Duration;
 use tonic::{Request, Response, Status};
 
 use crate::proto_types::rpc_v1;
+
+mod grpc_web;
+use grpc_web::GrpcWebPolicy;
+pub use grpc_web::GrpcWebSettings;
 
 const DEFAULT_RECOVERY_BATCH_SIZE: usize = 32;
 const DEFAULT_DELIVERY_BATCH_SIZE: usize = 32;
@@ -143,7 +148,7 @@ fn gateway_ready_query_fingerprint(
         digest.update(value.as_bytes());
         digest.update([0]);
     }
-    format!("gateway-ready:{:x}", digest.finalize())
+    format!("gateway-ready:{}", hex(digest.finalize()))
 }
 
 fn decode_gateway_ready_page_token(
@@ -365,12 +370,15 @@ struct ResolvedGatewayEndpoint {
 pub struct ListenerSettings {
     #[serde(default = "default_listen")]
     pub listen: String,
+    #[serde(default)]
+    pub grpc_web: GrpcWebSettings,
 }
 
 impl Default for ListenerSettings {
     fn default() -> Self {
         Self {
             listen: default_listen(),
+            grpc_web: GrpcWebSettings::default(),
         }
     }
 }
@@ -419,6 +427,11 @@ impl ServerSettings {
         parse_listener_addr("server.listen", &self.server.listen)
     }
 
+    /// gRPC-Web on the primary listener, or `None` when it is disabled.
+    fn grpc_web_policy(&self) -> Result<Option<GrpcWebPolicy>, String> {
+        self.server.grpc_web.policy(self.listen_addr()?)
+    }
+
     pub fn gateway_control_addr(
         &self,
         endpoint: &GatewayEndpointSettings,
@@ -446,9 +459,27 @@ impl ServerSettings {
             .collect()
     }
 
+    /// Applies the startup defaults and runs every startup check that does not
+    /// need the data root, so the same rules serve startup and
+    /// [`check_config`].
+    fn prepare_runtime(
+        &mut self,
+    ) -> Result<(RunnerConfig, Option<manager::ManagerConfig>), String> {
+        normalize_runner_settings(&mut self.tracker)?;
+        let config = validate_runner_settings(&self.tracker)?;
+        let manager_config = self
+            .tracker
+            .manager_settings
+            .as_ref()
+            .map(|value| manager::manager_config_for_tracker(value, config.data_root()))
+            .transpose()?;
+        Ok((config, manager_config))
+    }
+
     fn validate(&self) -> Result<(), String> {
         let mut gateway_ids = HashSet::new();
         let mut listener_addresses = HashSet::from([self.listen_addr()?]);
+        self.grpc_web_policy()?;
         for endpoint in &self.gateway_endpoints {
             if endpoint.gateway_id.trim().is_empty() {
                 return Err("gateway_id must not be empty".into());
@@ -465,11 +496,23 @@ impl ServerSettings {
                 }
             }
         }
+        // Gateway listeners serve the Manager, so without it startup would
+        // fail only after the data root had been created and locked.
+        if !self.gateway_endpoints.is_empty() && self.tracker.manager_settings.is_none() {
+            return Err("gateway_endpoints require tracker.manager_settings".into());
+        }
         if self.maintenance.recovery_batch_size == 0 || self.maintenance.delivery_batch_size == 0 {
             return Err("maintenance batch sizes must be positive".into());
         }
         Ok(())
     }
+}
+
+/// Validates a configuration file with the startup checks, without opening,
+/// locking or creating the data root, so a running server's configuration can
+/// be checked too.
+pub fn check_config(path: impl AsRef<Path>) -> Result<(), String> {
+    ServerSettings::load(path)?.prepare_runtime().map(|_| ())
 }
 
 fn parse_listener_addr(field: &str, value: &str) -> Result<SocketAddr, String> {
@@ -1022,6 +1065,7 @@ impl rpc_v1::outbox_maintenance_service_server::OutboxMaintenanceService for Grp
 pub async fn serve(settings: ServerSettings) -> Result<(), String> {
     settings.validate()?;
     let address = settings.listen_addr()?;
+    let grpc_web = settings.grpc_web_policy()?;
     let gateway_endpoints = settings.resolved_gateway_endpoints()?;
     let server = GrpcServer::new(IssueTrackerApplication::open(settings).await?);
     let mut gateway_tasks = tokio::task::JoinSet::new();
@@ -1046,7 +1090,7 @@ pub async fn serve(settings: ServerSettings) -> Result<(), String> {
     // Manager root lock can outlive the server lifecycle.
     let (maintenance_stop, mut maintenance_task) =
         spawn_server_resident_maintenance(server.clone());
-    let primary = serve_primary(address, server.clone());
+    let primary = serve_primary(address, server.clone(), grpc_web);
     tokio::pin!(primary);
     let mut maintenance_join_result: Option<Result<(), String>> = None;
     let result = tokio::select! {
@@ -1077,11 +1121,11 @@ fn maintenance_task_join_result(result: Result<(), tokio::task::JoinError>) -> R
 }
 
 async fn serve_gateway_control(address: SocketAddr, server: GrpcServer) -> Result<(), String> {
-    serve_routes(address, gateway_control_routes(server)).await
+    serve_routes(address, gateway_control_routes(server), None).await
 }
 
 async fn serve_gateway_worker(address: SocketAddr, server: GrpcServer) -> Result<(), String> {
-    serve_routes(address, gateway_worker_routes(server)?).await
+    serve_routes(address, gateway_worker_routes(server)?, None).await
 }
 
 fn spawn_server_resident_maintenance(
@@ -1104,12 +1148,26 @@ fn spawn_server_resident_maintenance(
     (maintenance_stop, maintenance_task)
 }
 
-async fn serve_primary(address: SocketAddr, server: GrpcServer) -> Result<(), String> {
-    serve_routes(address, primary_routes(server)).await
+async fn serve_primary(
+    address: SocketAddr,
+    server: GrpcServer,
+    grpc_web: Option<GrpcWebPolicy>,
+) -> Result<(), String> {
+    serve_routes(address, primary_routes(server), grpc_web.as_ref()).await
 }
 
-async fn serve_routes(address: SocketAddr, routes: tonic::service::Routes) -> Result<(), String> {
+/// `grpc_web` adds HTTP/1.1 and its layers server-wide, so its checks run
+/// before routing; without it the listener speaks HTTP/2 gRPC only.
+async fn serve_routes(
+    address: SocketAddr,
+    routes: tonic::service::Routes,
+    grpc_web: Option<&GrpcWebPolicy>,
+) -> Result<(), String> {
     tonic::transport::Server::builder()
+        .accept_http1(grpc_web.is_some())
+        .layer(tower::util::option_layer(
+            grpc_web.map(GrpcWebPolicy::layer),
+        ))
         .add_routes(routes)
         .serve_with_shutdown(address, shutdown_signal())
         .await

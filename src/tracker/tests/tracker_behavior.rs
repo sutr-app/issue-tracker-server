@@ -538,6 +538,7 @@ async fn canceled_issue_reopens_without_current_completion_but_keeps_history() {
             "reopen-test",
             Some("reopened after review"),
             None,
+            None,
         )
         .await
         .expect("canceled issue must reopen");
@@ -558,6 +559,7 @@ async fn canceled_issue_reopens_without_current_completion_but_keeps_history() {
                 "reopen-test",
                 None,
                 None,
+                None
             )
             .await,
         Err(TrackerError::InvalidLease { .. })
@@ -575,6 +577,7 @@ async fn canceled_issue_reopens_without_current_completion_but_keeps_history() {
             None,
             "reopen-test",
             Some("reopened after review"),
+            None,
             None,
         )
         .await
@@ -753,6 +756,7 @@ async fn ordinary_human_transition_cannot_bypass_an_active_claim() {
                 "human-cancel",
                 Some("ordinary transition"),
                 Some(&report),
+                None
             )
             .await,
         Err(TrackerError::InvalidLease { .. })

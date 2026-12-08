@@ -10,7 +10,7 @@ RPC 定義は `protobuf/rpc/v1` に service ごとに置き、共通の request�
 | Gateway worker | `IssueGateway`、`grpc.reflection.v1.ServerReflection` | `ManagerConsumerService`、`IssueExtract`、manager 個別 service、汎用 Issue service、`GatewayControlService` |
 | Gateway control | `GatewayControlService` | primary と worker の service |
 
-`IssueGateway` の domain method は `ListReady`、`Claim`、`Heartbeat`、`Release`、`Transition`、`CompleteExecutionToAwaitingReview` の六つだけである。worker reflection は `issue_gateway.proto` の import closure だけを公開し、ほかの service descriptor を含めない。
+`IssueGateway` の domain method は `ListReady`、`Claim`、`Heartbeat`、`Release`、`Transition`、`CompleteExecutionToAwaitingReview`、`BlockForInput` の七つだけである。worker reflection は `issue_gateway.proto` の import closure だけを公開し、ほかの service descriptor を含めない。
 
 primary reflection は、実際に primary に登録する `ManagerConsumerService`、`ManagerTrustedReadService`、`IssueExtract`、`ManagerInfoService`、`OutboxMaintenanceService` と各 import closure を v1 で公開する。reflection は listener の domain RPC 公開面を変えず、dynamic client が登録済み trusted-consumer service を発見するためのものとする。未登録の個別 entity service は descriptor に含めない。v1alpha reflection は公開しない。
 
@@ -38,7 +38,7 @@ primary reflection は、実際に primary に登録する `ManagerConsumerServi
 
 `ManagerTrustedReadService` は primary trusted-consumer 専用の読み取り facade で、`ListIssueHistory` と `GetDownstreamOperation` の二つだけを公開する。すべての要求に既存の `ManagerReadContext` を要求し、Manager の active data root、contract fingerprint、schema fingerprint を既存 trusted-read gate で照合する。履歴要求は canonical Issue ID に限定し、Manager/downstream operation ID の組を与えた場合は `manager_transition_issue` の Manager row と保存済み要求 snapshot の schema、digest、target、遷移先 Issue、audit context が一致することを確認する。要求から再導出した marker expectation も admission 時の値と照合し、失敗時は native Tracker を読み取らない。Downstream operation 要求ではさらに native marker の method、scope、request/contract fingerprint、identity、durability、replayability を照合してから binding を返す。operation ID を指定しない履歴要求は Manager row なしで Issue 履歴を読み取れる。
 
-`DurableOperation.request_digest` は元の Manager `TransitionIssueArgs` protobuf の SHA-256 digest であり、`request_snapshot_digest` と Outbox の `payload_digest` は内部 `DurableBackendRequest` の SHA-256 digest である。これらは異なる payload の digest なので直接比較しない。trusted read は保存済み内部要求と Manager audit から元の protobuf を再構成し、同じ Prost encoding と digest 経路で得た値が `request_digest` と完全一致することを要求する。内部 snapshot が省略する `lease_handle`（`Some([])` の presence を含む）や `awaiting_review` を元要求から再構成できない場合は fail-closed となる。そのような要求の trusted read をサポートするには、元の Manager protobuf snapshot を保存する上流変更が必要である。
+`DurableOperation.request_digest` は元の Manager `TransitionIssueArgs` protobuf の SHA-256 digest であり、`request_snapshot_digest` と Outbox の `payload_digest` は内部 `DurableBackendRequest` の SHA-256 digest である。これらは異なる payload の digest なので直接比較しない。trusted read は保存済み内部要求と Manager audit から元の protobuf を再構成し、同じ Prost encoding と digest 経路で得た値が `request_digest` と完全一致することを要求する。内部 snapshot が省略する `lease_handle`（`Some([])` の presence を含む）や `awaiting_review` を元要求から再構成できない場合は fail-closed となる。そのような要求の trusted read をサポートするには、元の Manager protobuf snapshot を保存する上流変更が必要である。Gateway の `BlockForInput` が付ける `human_input_question` も内部 snapshot に含まれないため fail-closed となる。primary の `TransitionIssue` に付ける `human_input_answer` は内部 snapshot に保存するので、元要求を再構成でき、binding できる。
 
 履歴の `page_size` は 1〜100 に制限し、要求および符号化応答は 4 MiB 以下とする。履歴 service は既存 native `HistoryPage` を返し、TaskChampion の write RPC や `ActivityService` を登録しない。caller audit metadata は認証・認可ではなく、認証は従来どおり primary trusted-consumer 境界が担う。
 

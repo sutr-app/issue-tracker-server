@@ -45,7 +45,7 @@ jobs:
   notices:
     name: Third-party license notices
     if: github.server_url == 'https://github.com'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     steps:
       - name: Checkout
@@ -54,12 +54,12 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
 
       - name: Install cargo-about
-        run: bash scripts/install-cargo-about.sh "${RUNNER_TEMP}/cargo-about"
+        uses: sutr-app/portable-binary-release/install-cargo-about@5d418450aa2aabbdf39c21e44c5696bc695ab594 # v1.0.2
 
       - name: Generate notices
         run: bash scripts/generate-third-party-licenses.sh notices/THIRD-PARTY-LICENSES.txt
@@ -121,10 +121,10 @@ jobs:
           sudo apt-get install -y --no-install-recommends musl-tools
 
       - name: Install protoc
-        run: bash scripts/install-protoc.sh "${RUNNER_TEMP}/protoc"
+        uses: sutr-app/portable-binary-release/install-protoc@5d418450aa2aabbdf39c21e44c5696bc695ab594 # v1.0.2
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
           targets: ${{ matrix.target }}
@@ -158,16 +158,32 @@ jobs:
           name: third-party-licenses
           path: notices
 
+      - name: Release version
+        id: version
+        run: echo "version=${GITHUB_REF_NAME#v}" >>"${GITHUB_OUTPUT}"
+
+      # What makes the binary unusable on the user's machine: Linux builds
+      # must be fully static (no libc floor); macOS builds may link only
+      # system libraries, must not demand a newer macOS than the deployment
+      # target and must carry a valid signature. The binary must also run and
+      # report the release version.
+      - name: Verify binary
+        uses: sutr-app/portable-binary-release/verify-binary@5d418450aa2aabbdf39c21e44c5696bc695ab594 # v1.0.2
+        with:
+          files: target/${{ matrix.target }}/release/${{ env.BINARY }}
+          kind: executable
+          linkage: static
+          macos-deployment-target: ${{ env.MACOSX_DEPLOYMENT_TARGET }}
+          allowed-deps: '/usr/lib/* /System/Library/*'
+          expected-version: ${{ steps.version.outputs.version }}
+
       # COPYFILE_DISABLE keeps macOS tar from adding AppleDouble (._*) files.
-      - name: Verify and package
+      - name: Package
         env:
           TARGET: ${{ matrix.target }}
-          # The matrix name is the platform verify-server-artifact.sh checks.
-          PLATFORM: ${{ matrix.name }}
           COPYFILE_DISABLE: '1'
         run: |
           built="target/${TARGET}/release/${BINARY}"
-          bash scripts/verify-server-artifact.sh "${built}" "${PLATFORM}" "${GITHUB_REF_NAME#v}"
           stage="${BINARY}-${TARGET}"
           mkdir -p "dist/${stage}"
           cp "${built}" LICENSE README.md README_ja.md notices/THIRD-PARTY-LICENSES.txt "dist/${stage}/"
@@ -190,7 +206,7 @@ jobs:
     name: Publish GitHub Release
     if: github.server_url == 'https://github.com'
     needs: build
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     permissions:
       contents: write
@@ -222,7 +238,7 @@ jobs:
           subject-path: dist/*.tar.gz
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           tag_name: ${{ github.ref_name }}
           name: ${{ github.ref_name }}

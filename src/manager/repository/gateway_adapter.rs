@@ -1,6 +1,7 @@
 //! Gateway repository trait implementation and resolution validation.
 
 use super::*;
+use crate::digest::sha256_hex;
 
 fn resolve_candidate_success_result(receipt: &pb::ResolutionReceipt) -> (Vec<u8>, pb::Snapshot) {
     let payload = pb::ResolveCandidateResult {
@@ -1498,17 +1499,14 @@ pub(super) fn operation_history_query_fingerprint(
     context: Option<&pb::ManagerReadContext>,
 ) -> String {
     let context = context.map(Message::encode_to_vec).unwrap_or_default();
-    format!(
-        "{:x}",
-        Sha256::digest(
-            [
-                b"list-operation-history\0".as_slice(),
-                filter.encode_to_vec().as_slice(),
-                b"\0",
-                context.as_slice(),
-            ]
-            .concat()
-        )
+    sha256_hex(
+        [
+            b"list-operation-history\0".as_slice(),
+            filter.encode_to_vec().as_slice(),
+            b"\0",
+            context.as_slice(),
+        ]
+        .concat(),
     )
 }
 
@@ -1598,18 +1596,15 @@ pub(super) fn manager_entity_query_fingerprint<F: Message>(
 ) -> String {
     let filter = filter.map(Message::encode_to_vec).unwrap_or_default();
     let context = context.map(Message::encode_to_vec).unwrap_or_default();
-    format!(
-        "{:x}",
-        Sha256::digest(
-            [
-                method.as_bytes(),
-                b"\0",
-                filter.as_slice(),
-                b"\0",
-                context.as_slice(),
-            ]
-            .concat()
-        )
+    sha256_hex(
+        [
+            method.as_bytes(),
+            b"\0",
+            filter.as_slice(),
+            b"\0",
+            context.as_slice(),
+        ]
+        .concat(),
     )
 }
 

@@ -1,3 +1,4 @@
+use crate::digest::sha256_hex;
 use crate::error::TrackerError;
 use sha2::{Digest, Sha256};
 
@@ -364,10 +365,7 @@ impl PageSizeLimits {
 }
 
 fn digest(secret: &str, payload: &str) -> String {
-    format!(
-        "{:x}",
-        Sha256::digest(format!("{secret}\0{payload}").as_bytes())
-    )
+    sha256_hex(format!("{secret}\0{payload}"))
 }
 
 fn escape(value: &str) -> String {

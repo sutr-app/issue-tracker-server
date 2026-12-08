@@ -409,6 +409,9 @@ impl Tracker {
                 .and_then(|v| v.parse().ok())
                 .filter(|v| *v > 0),
             lease_handle: None,
+            human_input: metadata.human_input,
+            execution: metadata.execution,
+            latest_awaiting_review: metadata.latest_awaiting_review,
         })
     }
 }

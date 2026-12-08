@@ -582,6 +582,7 @@ fn internal_service_advertises_wired_ownership_capabilities() {
             crate::proto_types::manager_v1::ManagerFeature::IssueAdminActions as i32,
             crate::proto_types::manager_v1::ManagerFeature::IssueOperationResolution as i32,
             crate::proto_types::manager_v1::ManagerFeature::OwnershipDiagnostics as i32,
+            crate::proto_types::manager_v1::ManagerFeature::IssueSortPriority as i32,
         ]
     );
     assert_eq!(info.store_identities.len(), 2);
@@ -2552,6 +2553,95 @@ async fn review_candidate_continuation_is_served_from_the_pin_without_rereading_
         }
         Outcome::Error(error) => panic!("unexpected continuation error: {error:?}"),
     }
+}
+
+#[tokio::test]
+async fn priority_sorted_list_keeps_order_across_pages_without_duplicates_or_gaps() {
+    use crate::proto_types::manager_v1::{ListIssuesWithSyncArgs, PageRequest};
+    use crate::v1;
+
+    let tracker_root = tempdir().expect("tracker root");
+    let tracker = crate::tracker::Tracker::open(tracker_root.path())
+        .await
+        .expect("open tracker");
+    for (title, priority) in [
+        ("p2", v1::IssuePriority::P2),
+        ("p0", v1::IssuePriority::P0),
+        ("p4", v1::IssuePriority::P4),
+        ("p1", v1::IssuePriority::P1),
+        ("p3", v1::IssuePriority::P3),
+    ] {
+        let draft = v1::IssueDraft {
+            title: title.into(),
+            kind: v1::IssueKind::Task as i32,
+            priority: priority as i32,
+            creation_basis: v1::CreationBasis::Explicit as i32,
+            confirmation_status: v1::ConfirmationStatus::Confirmed as i32,
+            initial_state: v1::IssueState::Open as i32,
+            ..Default::default()
+        };
+        tracker
+            .create_with_draft(
+                uuid::Uuid::new_v4(),
+                &format!("create-{title}"),
+                &draft,
+                "human",
+                &format!("create-{title}"),
+            )
+            .await
+            .expect("create issue");
+    }
+    let (_config, manager) = manager_for_test();
+
+    let mut titles = Vec::new();
+    let mut page_token = None;
+    let mut first_token: Option<String> = None;
+    loop {
+        let page = manager
+            .list_issues_with_sync(
+                &tracker,
+                &ListIssuesWithSyncArgs {
+                    sort: v1::IssueSort::PriorityDesc as i32,
+                    page: Some(PageRequest {
+                        page_size: 2,
+                        page_token: page_token.clone(),
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("list page");
+        titles.extend(
+            page.issues
+                .iter()
+                .filter_map(|view| view.issue.as_ref())
+                .map(|issue| issue.title.clone()),
+        );
+        page_token = page.page.and_then(|page| page.next_page_token);
+        first_token = first_token.or_else(|| page_token.clone());
+        if page_token.is_none() {
+            break;
+        }
+    }
+
+    assert_eq!(titles, ["p0", "p1", "p2", "p3", "p4"]);
+    let other_sort = manager
+        .list_issues_with_sync(
+            &tracker,
+            &ListIssuesWithSyncArgs {
+                sort: v1::IssueSort::UpdatedDesc as i32,
+                page: Some(PageRequest {
+                    page_size: 2,
+                    page_token: first_token,
+                }),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(
+        other_sort.is_err(),
+        "a priority-sort token must not continue another sort"
+    );
 }
 
 #[tokio::test]

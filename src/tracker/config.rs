@@ -1,5 +1,5 @@
+use crate::digest::sha256_id;
 use crate::{Tracker, tracker::actor::ActorIdentity, v1};
-use sha2::{Digest, Sha256};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -158,7 +158,7 @@ impl RunnerConfig {
 }
 
 pub(crate) fn contract_fingerprint() -> String {
-    format!("sha256:{:x}", Sha256::digest(CONTRACT_VERSION.as_bytes()))
+    sha256_id(CONTRACT_VERSION)
 }
 
 #[derive(Clone, Default)]

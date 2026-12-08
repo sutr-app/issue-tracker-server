@@ -32,7 +32,7 @@ pub(crate) fn operation(
     let result_snapshot = issue.map(|issue| v1::OperationResultSnapshot {
         value: Some(v1::operation_result_snapshot::Value::IssueMutation(
             v1::IssueMutationSnapshot {
-                current: Some(issue_details(issue)),
+                current: Some(operation_snapshot_details(issue)),
                 previous_state: None,
                 changed_fields: Vec::new(),
             },
@@ -66,4 +66,14 @@ pub(crate) fn non_replayable_operation(mut record: v1::OperationRecord) -> v1::O
     record.result_replayability = v1::OperationResultReplayability::NotReplayable as i32;
     record.result_snapshot = None;
     record
+}
+
+/// Live records follow the persisted marker snapshot's field rule, so a live
+/// and a replayed record carry the same fields.
+fn operation_snapshot_details(issue: &Issue) -> v1::IssueDetails {
+    let mut details = issue_details(issue);
+    if let Some(issue) = details.issue.as_mut() {
+        super::operation_log::omit_snapshot_excluded_fields(issue);
+    }
+    details
 }

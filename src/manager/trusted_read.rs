@@ -206,6 +206,7 @@ async fn get_bound_manager_operation(
                 value,
             ) => pb::transition_issue_args::TerminalReport::Cancellation(value),
         }),
+        human_input_answer: transition.human_input_answer,
         ..Default::default()
     };
     let manager_request_payload = manager_request.encode_to_vec();

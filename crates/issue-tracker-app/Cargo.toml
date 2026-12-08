@@ -14,6 +14,7 @@ anyhow.workspace = true
 async-trait.workspace = true
 command-utils.workspace = true
 fs2.workspace = true
+http.workspace = true
 issue-tracker-proto = { path = "../issue-tracker-proto" }
 prost.workspace = true
 rusqlite.workspace = true
@@ -28,6 +29,9 @@ toml.workspace = true
 tonic.workspace = true
 tonic-prost.workspace = true
 tonic-reflection.workspace = true
+tonic-web.workspace = true
+tower.workspace = true
+tower-http.workspace = true
 unicode-normalization.workspace = true
 uuid.workspace = true
 

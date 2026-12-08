@@ -1,11 +1,14 @@
 use dotenvy::dotenv;
-use issue_tracker_app::server::ServerSettings;
+use issue_tracker_app::server::{ServerSettings, check_config};
 use issue_tracker_front::FrontModule;
 
-const USAGE: &str = "usage: issue-tracker-server --config <path>";
+// One line: main reports it through the Debug form of its error, which would
+// print a line break as `\n`.
+const USAGE: &str = "usage: issue-tracker-server --config <path> | --check-config <path>";
 
 enum Invocation {
     Version,
+    CheckConfig { config: String },
     Serve { config: String },
     Invalid,
 }
@@ -15,6 +18,9 @@ impl Invocation {
         let arguments = arguments.collect::<Vec<_>>();
         match arguments.as_slice() {
             [flag] if flag == "--version" => Self::Version,
+            [flag, config] if flag == "--check-config" => Self::CheckConfig {
+                config: config.clone(),
+            },
             [flag, config] if flag == "--config" => Self::Serve {
                 config: config.clone(),
             },
@@ -25,13 +31,24 @@ impl Invocation {
 
 #[tokio::main]
 async fn main() -> Result<(), String> {
-    let invocation = Invocation::parse(std::env::args().skip(1));
-    // Answered before .env and tracing so that checking the version of a
-    // downloaded binary never creates log files in the working directory.
-    if let Invocation::Version = invocation {
-        println!("issue-tracker-server {}", env!("CARGO_PKG_VERSION"));
-        return Ok(());
-    }
+    // Answered before .env and tracing, so that checking the version of a
+    // downloaded binary, or a configuration before every save, never creates
+    // log files in the working directory.
+    let invocation = match Invocation::parse(std::env::args().skip(1)) {
+        Invocation::Version => {
+            println!("issue-tracker-server {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        Invocation::CheckConfig { config } => {
+            if let Err(error) = check_config(config) {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+            println!("ok");
+            return Ok(());
+        }
+        invocation => invocation,
+    };
 
     // Usage errors are reported only after logging is configured, so they
     // reach the configured log outputs too.
@@ -42,7 +59,7 @@ async fn main() -> Result<(), String> {
 
     let result = match invocation {
         Invocation::Serve { config } => serve(config).await,
-        Invocation::Version | Invocation::Invalid => Err(USAGE.into()),
+        _ => Err(USAGE.into()),
     };
 
     command_utils::util::tracing::shutdown_tracer_provider();

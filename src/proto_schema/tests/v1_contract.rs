@@ -1,11 +1,11 @@
 use super::super::*;
 use super::support::{assert_dense_proto_numbering, assert_primary_message, descriptor};
+use crate::digest::sha256_id;
 use crate::proto_types::v1;
 use prost::Message;
-use sha2::{Digest, Sha256};
 
 fn operation_fingerprint(input: &v1::OperationFingerprintInput) -> String {
-    format!("sha256:{:x}", Sha256::digest(input.encode_to_vec()))
+    sha256_id(input.encode_to_vec())
 }
 
 fn validate_update_mask(fields: &[i32]) -> Result<(), &'static str> {
@@ -306,6 +306,8 @@ fn v1_completion_and_cancellation_are_typed_history_data() {
         completion: Some(completion),
         cancellation: None,
         awaiting_review: None,
+        human_input_question: None,
+        human_input_answer: None,
     };
     let history = v1::IssueHistoryEntry {
         state_change: Some(state_change),
@@ -332,10 +334,7 @@ fn awaiting_review_appends_the_state_enum_and_uses_an_explicit_gateway_contract(
     assert_eq!(crate::Tracker::contract_version(), "lookback-issue/v7");
     assert_eq!(
         crate::Tracker::schema_fingerprint(),
-        format!(
-            "sha256:{:x}",
-            Sha256::digest(b"lookback-issue-v7-taskchampion-3.1.0")
-        )
+        sha256_id(b"lookback-issue-v7-taskchampion-3.1.0")
     );
 
     let completion = v1::AwaitingReviewCompletion {
@@ -366,6 +365,33 @@ fn awaiting_review_appends_the_state_enum_and_uses_an_explicit_gateway_contract(
         )
         .unwrap();
     assert_eq!(decoded, request);
+}
+
+#[test]
+fn human_input_fields_are_appended_without_a_contract_change() {
+    for field in [
+        "optional IssueHumanInput human_input = 23;",
+        "IssueExecutionCounters execution = 24;",
+        "optional LatestAwaitingReview latest_awaiting_review = 25;",
+        "optional HumanInputQuestion human_input_question = 6;",
+        "optional HumanInputAnswer human_input_answer = 7;",
+    ] {
+        assert!(COMMON_PROTO.contains(field), "{field}");
+    }
+    assert!(METHODS_PROTO.contains("optional HumanInputAnswer human_input_answer = 10;"));
+    assert!(
+        MANAGER_METHODS_PROTO
+            .contains("issue_tracker.v1.HumanInputQuestion human_input_question = 11;")
+    );
+    assert!(
+        MANAGER_METHODS_PROTO
+            .contains("issue_tracker.v1.HumanInputAnswer human_input_answer = 12;")
+    );
+    assert_eq!(crate::Tracker::contract_version(), "lookback-issue/v7");
+    assert_eq!(
+        crate::manager::MANAGER_CONTRACT_VERSION,
+        "issue-tracker-manager/v14"
+    );
 }
 
 #[test]

@@ -13,7 +13,7 @@ server の listen address は設定できます。既定値は loopback address 
 - **安全な更新**: revision と operation ID により、同じ要求の再送を安全に処理し、競合や循環 relation を検出します。
 - **データの持ち運び**: 検証済み SQLite backup artifact の作成と、Issue・relation・履歴の JSON export を行えます。
 - **統合向け manager 機能**: manager settings を指定した場合、候補、evidence、durable operation、outbox、外部 backend への配送を利用できます。`manager_get_contract_info` で利用可能な機能と正常性を確認してください。
-- **listener の公開面**: manager settings を指定した場合、primary trusted-consumer listener は `ManagerConsumerService`、`ManagerTrustedReadService`、`IssueExtract`、`ManagerInfoService`、`OutboxMaintenanceService` を公開します。`ManagerConsumerService` には trusted consumer 専用の `UpdateCandidate`、`ListEvidence`、`AddIssueRelation` も含まれます。設定された各 Gateway worker listener は `ListReady`、`Claim`、`Heartbeat`、`Release`、`Transition`、`CompleteExecutionToAwaitingReview` を持つ `IssueGateway` と、その descriptor closure を読む専用の `grpc.reflection.v1.ServerReflection` だけを公開します。
+- **listener の公開面**: manager settings を指定した場合、primary trusted-consumer listener は `ManagerConsumerService`、`ManagerTrustedReadService`、`IssueExtract`、`ManagerInfoService`、`OutboxMaintenanceService` を公開します。`ManagerConsumerService` には trusted consumer 専用の `UpdateCandidate`、`ListEvidence`、`AddIssueRelation` も含まれます。設定された各 Gateway worker listener は `ListReady`、`Claim`、`Heartbeat`、`Release`、`Transition`、`CompleteExecutionToAwaitingReview`、`BlockForInput` を持つ `IssueGateway` と、その descriptor closure を読む専用の `grpc.reflection.v1.ServerReflection` だけを公開します。
 - **IssueGateway**: manager 有効時に使う縮小面です。caller は manager write context、actor、lease handle を送りません。create はサーバが根拠を合成し、claim は過程メモリ上の capability id だけを返します。契約は [`issue_gateway.proto`](protobuf/rpc/v1/issue_gateway.proto) が正本です。
 - **IssueExtract**: manager 有効時に、全 Candidate 入力を versioned な構造化 policy で評価します。ExtractionRun には immutable な policy snapshot と切詰め情報を残し、条件を満たせば `UNREVIEWED` Issue を登録します。抽出無効時は永続化しない skipped outcome を返します。LLM は実行しません。契約は [`issue_extract.proto`](protobuf/rpc/v1/issue_extract.proto) が正本です。
 
@@ -53,6 +53,7 @@ macOS 版は ad-hoc 署名のみで公証していません。ブラウザで取
    ```
 
 2. TOML 設定を用意し、`issue-tracker-server --config <path>` を実行します。listen address は `127.0.0.1:50051` が既定です。
+   起動せずに設定ファイルを検証するには、`issue-tracker-server --check-config <path>` を実行します。起動時と同じ検証を行い、問題がなければ `ok` を出して終了コード 0 で、問題があれば標準エラーに理由を出して終了コード 1 で終わります。data root を開かず、lock も作成もしないので、起動中の server の設定も検証できます。listen の port が空いているか、保存済みのデータが設定と合うかは検証しません（これらは起動時に検証されます）。
    `.env` による file および OTLP の log 出力は[ログ出力の運用手順](docs/logging-operations.md)を参照してください。
 3. gRPC client から `GetContractInfo` を呼び、その後 `CreateIssue`、`ListIssues`、`TransitionIssue` などの目的別 RPC を呼び出します。
 4. manager 機能を使う場合は manager settings を指定します。server が所有権保守と durable outbox driver を常駐実行するため、manager の `GetContractInfo` が `HEALTH_STATUS_HEALTHY` と `ACTIVATION_STATUS_READY` を返すことを確認してから backend 書込みを開始します。`RunOutboxCycle` は明示的な保守周期の実行用に利用できます。
@@ -71,6 +72,14 @@ macOS 版は ad-hoc 署名のみで公証していません。ブラウザで取
 
 この契約は writer/consumer の段階的な導入として展開します。まず旧 Gateway writer をすべて更新・停止し、すべての reader が状態値 7 を解釈し、未知の状態値では fail-closed になることを確認します。その後、consumer が `awaiting_review/v1` で新 RPC を呼べるようにします。同じ Tracker root に新旧の writer を混在させないでください。`AWAITING_REVIEW` が書き込まれた後に旧 binary へ戻すこともできません。保持している v7 schema fingerprint は機能交渉のための値ではありません。展開前に backup を取得してください。
 
+### 人の入力待ち
+
+人の判断が必要になった worker は、`IssueGateway/BlockForInput` に有効な capability、最新の revision、質問（`kind`、1,024 文字以下の表示用の `summary`、任意で 16 KiB 以下の `detail` と `run_id`）を送ります。server は、`IN_PROGRESS` から `BLOCKED` への遷移、質問の記録、claim 全体の解除を一つの commit で行い、Issue の `human_input.waiting` が true になります。capability は成功時と、Manager に届いた後に結果が不明になったときに消費します（それより前の失敗では残ります）。同じ capability epoch で同一の要求を再送すると、元の結果を返します。汎用の `Transition` で入った `BLOCKED` は claim を残したままで、人の入力待ちではありません。
+
+trusted consumer は、`ManagerConsumerService.TransitionIssue`（`BLOCKED → OPEN`）で人の入力待ちを再開します。任意で `human_input_answer` を付けられます。回答を付けられるのは人の入力待ちの再開だけで、primary listener に送った `human_input_question` は拒否します。
+
+Issue は、実行回数 `execution`（`claim_count`、`review_return_count`、`counted_since`）と、レビュー待ちの間だけ最新の完了を持つ `latest_awaiting_review` も返します。Claim で `claim_count` が 1 増えます。`BLOCKED → OPEN` と `CANCELED → OPEN` は両方を 0 に戻し、`AWAITING_REVIEW → OPEN` は `claim_count` を 0 に戻して `review_return_count` を 1 増やします。完了の符号化サイズが 256 KiB を超える場合は、run ID、commit ID、時刻と `truncated` だけを返します。`truncated` の値で判定しないでください。
+
 ## 利用時の注意
 
 - `data_root` は runner 専用の directory にしてください。同じ root を別の writer から同時に扱うことはできません。
@@ -78,6 +87,7 @@ macOS 版は ad-hoc 署名のみで公証していません。ブラウザで取
 - `ClaimService` の lease handle は成功応答でのみ返ります。再取得や再送を前提に保存しないでください。`IssueGateway/Claim` は handle の代わりに capability id を返し、再起動で失効します。
 - backup は artifact を作成する機能です。artifact の metadata は取得できますが、bytes は API から返しません。稼働中 root の復元は plugin API では提供しません。artifact の保管と Rust library API による復元は[バックアップと復元の運用手順](docs/backup-restore-operations.md)を参照してください。
 - 認証、認可、tenant 分離、利用者への確認は host または consumer の責務です。
+- primary listener の gRPC-Web（`[server.grpc_web]`。既定で無効）は、loopback の address で単一の利用者のブラウザから使うための機能です。HTTP/1.x の要求の `Host` と `Origin` の header を制限しますが、呼び出し元を認証しないので、認証の代わりにしないでください。設定は[listener の公開面](docs/grpc-server-spec.md#primary-listener-の-grpc-web)を参照してください。
 
 ## API リファレンス
 

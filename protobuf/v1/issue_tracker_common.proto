@@ -292,6 +292,65 @@ message Issue {
   repeated MetadataEntry provenance_metadata = 20;
   optional ClaimView claim = 21;
   repeated SourceEvidenceRef source_evidence = 22;
+  // The latest question and answer of a human-input wait, if one ever existed.
+  optional IssueHumanInput human_input = 23;
+  // Execution counters used by consumers to bound automatic retries.
+  IssueExecutionCounters execution = 24;
+  // Present only while the Issue is AWAITING_REVIEW.
+  optional LatestAwaitingReview latest_awaiting_review = 25;
+}
+// Why a worker stopped and asked for a human decision.
+enum HumanInputQuestionKind {
+  HUMAN_INPUT_QUESTION_KIND_UNSPECIFIED = 0;
+  HUMAN_INPUT_QUESTION_KIND_NEEDS_CLARIFICATION = 1;
+  HUMAN_INPUT_QUESTION_KIND_NOT_ACTIONABLE = 2;
+  HUMAN_INPUT_QUESTION_KIND_TOO_LARGE = 3;
+  HUMAN_INPUT_QUESTION_KIND_REPEATED_FAILURE = 4;
+  HUMAN_INPUT_QUESTION_KIND_OTHER = 5;
+}
+// A question raised by a worker when it enters a human-input wait.
+message HumanInputQuestion {
+  HumanInputQuestionKind kind = 1;
+  // Display-safe text: non-blank, at most 1,024 characters, no control characters.
+  string summary = 2;
+  // At most 16 KiB.
+  optional string detail = 3;
+  // At most 256 bytes.
+  optional string run_id = 4;
+}
+// A human answer recorded when a human-input wait is resumed.
+message HumanInputAnswer {
+  // Display-safe text when present.
+  optional string summary = 1;
+  // At most 16 KiB.
+  optional string detail = 2;
+}
+// The latest human-input question and its answer.
+message IssueHumanInput {
+  // True only while the Issue is in the human-input wait that asked `question`.
+  bool waiting = 1;
+  HumanInputQuestion question = 2;
+  UtcInstant asked_at = 3;
+  optional HumanInputAnswer answer = 4;
+  optional UtcInstant answered_at = 5;
+  // Audit actor that resumed the wait with `answer`.
+  optional string answered_by_actor_id = 6;
+}
+// Counters since `counted_since`; absent values in older roots read as zero.
+message IssueExecutionCounters {
+  uint32 claim_count = 1;
+  uint32 review_return_count = 2;
+  UtcInstant counted_since = 3;
+}
+// The latest completion into AWAITING_REVIEW.
+message LatestAwaitingReview {
+  string run_id = 1;
+  string full_commit_id = 2;
+  UtcInstant entered_at = 3;
+  // Omitted when the encoded completion exceeds the projection limit.
+  optional AwaitingReviewCompletion completion = 4;
+  // True when `completion` was omitted; consumers must not decide from it.
+  bool truncated = 5;
 }
 // A directed relationship between two Issues.
 message IssueRelation {
@@ -368,6 +427,8 @@ message StateHistoryDetail {
   optional CompletionReport completion = 3;
   optional CancellationReport cancellation = 4;
   optional AwaitingReviewCompletion awaiting_review = 5;
+  optional HumanInputQuestion human_input_question = 6;
+  optional HumanInputAnswer human_input_answer = 7;
 }
 // Claim lifecycle details attached to a history event.
 message ClaimHistoryDetail {
@@ -426,11 +487,19 @@ message PageInfo {
 }
 // Selects the ordering used to list Issues.
 enum IssueSort {
+  // Same as ISSUE_SORT_CANONICAL_READY.
   ISSUE_SORT_UNSPECIFIED = 0;
+  // Issue ID order.
   ISSUE_SORT_CANONICAL_READY = 1;
+  // Most recently updated first.
   ISSUE_SORT_UPDATED_DESC = 2;
+  // Oldest first.
   ISSUE_SORT_CREATED_ASC = 3;
+  // Newest first.
   ISSUE_SORT_CREATED_DESC = 4;
+  // Highest priority first (P0 to P4, then unspecified), then most recently
+  // updated first. v1 ListIssues orders it by Issue ID.
+  ISSUE_SORT_PRIORITY_DESC = 5;
 }
 // Optional criteria used to restrict a list of Issues.
 message IssueFilter {

@@ -5,6 +5,7 @@
 //! precedence, so an incomplete or inconsistent operation history is safe by
 //! default (`Unconfirmed`).
 
+use crate::digest::hex;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 
@@ -796,7 +797,7 @@ fn fingerprint_strings(values: &[String]) -> String {
         hasher.update(value.as_bytes());
         hasher.update([0x1f]);
     }
-    format!("{:x}", hasher.finalize())
+    hex(hasher.finalize())
 }
 
 #[cfg(test)]

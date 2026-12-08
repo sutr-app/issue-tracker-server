@@ -13,6 +13,14 @@ struct LocalTaskChampionSyncServer {
     snapshot: Option<(VersionId, Snapshot)>,
 }
 
+impl LocalTaskChampionSyncServer {
+    fn latest(&self) -> VersionId {
+        self.versions
+            .last()
+            .map_or(NIL_VERSION_ID, |(version_id, _, _)| *version_id)
+    }
+}
+
 #[async_trait(?Send)]
 impl Server for LocalTaskChampionSyncServer {
     async fn add_version(
@@ -20,10 +28,7 @@ impl Server for LocalTaskChampionSyncServer {
         parent_version_id: VersionId,
         history_segment: HistorySegment,
     ) -> Result<(AddVersionResult, SnapshotUrgency), taskchampion::Error> {
-        let latest = self
-            .versions
-            .last()
-            .map_or(NIL_VERSION_ID, |(version_id, _, _)| *version_id);
+        let latest = self.latest();
         if parent_version_id != latest {
             return Ok((
                 AddVersionResult::ExpectedParentVersion(latest),
@@ -65,6 +70,10 @@ impl Server for LocalTaskChampionSyncServer {
 
     async fn get_snapshot(&mut self) -> Result<Option<(VersionId, Snapshot)>, taskchampion::Error> {
         Ok(self.snapshot.clone())
+    }
+
+    async fn latest_version_id(&mut self) -> Result<VersionId, taskchampion::Error> {
+        Ok(self.latest())
     }
 }
 

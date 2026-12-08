@@ -2,7 +2,7 @@
 set -euo pipefail
 
 manifest_path="${1:-Cargo.toml}"
-expected_version="${TASKCHAMPION_VERSION:-3.1.0}"
+expected_version="${TASKCHAMPION_VERSION:-3.2.0}"
 
 grep -q "version = \"=${expected_version}\"" "$(dirname "$manifest_path")/Cargo.toml"
 "$(dirname "$manifest_path")/tests/release_gates.sh"

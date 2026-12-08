@@ -92,7 +92,7 @@ pub struct IssueRelation {
     pub created_by: Option<Value>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Issue {
     pub id: Uuid,
     pub title: String,
@@ -119,9 +119,28 @@ pub struct Issue {
     pub lease_expires_at: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lease_handle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human_input: Option<crate::v1::IssueHumanInput>,
+    #[serde(default)]
+    pub execution: ExecutionCounters,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_awaiting_review: Option<crate::v1::LatestAwaitingReview>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+/// Counters persisted in Issue metadata. Roots written before the counters
+/// existed deserialize to zero and are never back-filled from history.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExecutionCounters {
+    #[serde(default)]
+    pub claim_count: u32,
+    #[serde(default)]
+    pub review_return_count: u32,
+    /// Seconds since the Unix epoch of the last full reset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counted_since: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub(crate) struct IssueMetadata {
     #[serde(default)]
     pub(crate) description: String,
@@ -155,9 +174,19 @@ pub(crate) struct IssueMetadata {
     pub(crate) provenance_metadata: Vec<Value>,
     #[serde(default)]
     pub(crate) source_evidence: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) human_input: Option<crate::v1::IssueHumanInput>,
+    #[serde(default, skip_serializing_if = "is_zero_counters")]
+    pub(crate) execution: ExecutionCounters,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) latest_awaiting_review: Option<crate::v1::LatestAwaitingReview>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+fn is_zero_counters(value: &ExecutionCounters) -> bool {
+    *value == ExecutionCounters::default()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ExportBundle {
     pub contract: String,
     pub schema_fingerprint: String,

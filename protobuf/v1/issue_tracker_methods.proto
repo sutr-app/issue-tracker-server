@@ -185,6 +185,8 @@ message TransitionIssueArgs {
     CompletionReport completion = 8;
     CancellationReport cancellation = 9;
   }
+  // Allowed only when resuming a human-input wait to the open state.
+  optional HumanInputAnswer human_input_answer = 10;
 }
 // Returns the transitioned issue mutation or a request error.
 message TransitionIssueResult {

@@ -2171,14 +2171,13 @@ pub(super) fn validate_issue_creation_request(
         ));
     }
     validate_strong_detection_proof(draft, request.strong_detection_proof.as_ref())?;
-    let human_explicit_without_evidence = draft.creation_basis
-        == v1::CreationBasis::Explicit as i32
-        && actor_audit.is_some_and(|audit| audit.actor_kind == v1::ActorKind::Human as i32);
-    if !draft.source_evidence.is_empty() || human_explicit_without_evidence {
+    if !draft.source_evidence.is_empty()
+        || super::super::validation::may_create_without_evidence(draft.creation_basis, actor_audit)
+    {
         Ok(())
     } else {
         Err(domain_error(
-            "source evidence is required unless a human explicitly creates the issue",
+            "source evidence is required unless a human files or imports the issue",
         ))
     }
 }

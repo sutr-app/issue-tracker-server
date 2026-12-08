@@ -4,15 +4,14 @@ use super::{
     ENTITY_KEY, ID_KEY, IssueState, MAPPING_SCHEMA_VERSION, METADATA_ENTITY, SCHEMA_VERSION_KEY,
     STATE_KEY, Tracker, TrackerError, conversion::instant, now, revision, validate_issue_task,
 };
+use crate::digest::sha256_id;
 use crate::{tracker::config::contract_fingerprint, v1};
-use sha2::{Digest, Sha256};
 use std::{fs, path::Path};
 use taskchampion::{Replica, SqliteStorage, storage::AccessMode};
 
 pub(crate) fn file_digest(path: &Path) -> Result<String, String> {
-    Ok(format!(
-        "sha256:{:x}",
-        Sha256::digest(fs::read(path).map_err(|error| error.to_string())?)
+    Ok(sha256_id(
+        fs::read(path).map_err(|error| error.to_string())?,
     ))
 }
 pub(crate) fn checkpoint_sqlite(path: &Path) -> Result<(), TrackerError> {
@@ -149,7 +148,7 @@ pub(crate) fn artifact_from_directory(
     Ok(v1::Artifact {
         artifact_id: artifact_id.to_owned(),
         relative_path,
-        digest: format!("sha256:{:x}", Sha256::digest(digest_input)),
+        digest: sha256_id(digest_input),
         size_bytes: size,
         created_at: Some(instant(now())),
         contract_fingerprint: contract_fingerprint(),

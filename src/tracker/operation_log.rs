@@ -7,22 +7,18 @@ use super::{
     now, revision,
     task_mapping::metadata_from_task,
 };
+use crate::digest::{hex, sha256_hex};
 use crate::manager::operations::digest_bytes;
 use crate::proto_types::manager_v1;
 use crate::tracker::artifacts::set;
 use crate::v1;
 use prost::Message;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use taskchampion::Operations;
 use uuid::Uuid;
 
 const ADMIN_RECEIPT_PREFIX: &str = "lb.admin_receipt.";
 pub(crate) const OPERATION_FENCE_PREFIX: &str = "lb.operation_fence.";
-
-fn encode_hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
 
 fn decode_hex(value: &str) -> Option<Vec<u8>> {
     if !value.len().is_multiple_of(2) {
@@ -47,7 +43,7 @@ pub(crate) fn set_admin_receipt_payload(
     set(
         task,
         &format!("{ADMIN_RECEIPT_PREFIX}{operation_id}"),
-        &encode_hex(&payload),
+        &hex(&payload),
         ops,
     )
 }
@@ -176,6 +172,13 @@ fn marker_result_snapshot(
                 lease_expires_at: Some(instant(expires)),
                 claim_revision: revision,
             }),
+        execution: Some(super::human_input::execution_proto(
+            &metadata.execution,
+            metadata.created_at,
+        )),
+        human_input: metadata.human_input,
+        // See `omit_snapshot_excluded_fields`.
+        latest_awaiting_review: None,
         ..Default::default()
     };
     let mut snapshot = v1::OperationResultSnapshot {
@@ -288,7 +291,7 @@ pub(crate) fn set_history_session(
     )
 }
 pub(crate) fn marker_digest(parts: &[&str]) -> String {
-    format!("{:x}", Sha256::digest(parts.join("\u{1f}").as_bytes()))
+    sha256_hex(parts.join("\u{1f}"))
 }
 pub(crate) fn operation_replayed(
     task: &taskchampion::Task,
@@ -319,6 +322,13 @@ pub(crate) fn operation_replayed(
         Err(TrackerError::IdempotencyConflict)
     }
 }
+/// Clears Issue fields that operation result snapshots never carry. Snapshots
+/// are kept for every operation; copying a completion of up to 256 KiB into
+/// each would duplicate what history and reads already provide.
+pub(crate) fn omit_snapshot_excluded_fields(issue: &mut v1::Issue) {
+    issue.latest_awaiting_review = None;
+}
+
 #[cfg(test)]
 mod tests {
     use super::marker_digest;

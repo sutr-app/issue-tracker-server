@@ -1613,6 +1613,7 @@ fn configured_non_loopback_listener_is_accepted() {
     let settings = ServerSettings {
         server: ListenerSettings {
             listen: "0.0.0.0:50051".into(),
+            ..Default::default()
         },
         gateway_endpoints: vec![],
         tracker: v1::IssueTrackerRunnerSettings::default(),
@@ -1676,8 +1677,12 @@ fn gateway_endpoint_settings_accept_distinct_gateway_ids_and_addresses() {
     let mut settings = ServerSettings {
         server: ListenerSettings {
             listen: "127.0.0.1:50051".into(),
+            ..Default::default()
         },
-        tracker: v1::IssueTrackerRunnerSettings::default(),
+        tracker: v1::IssueTrackerRunnerSettings {
+            manager_settings: Some(Default::default()),
+            ..Default::default()
+        },
         maintenance: MaintenanceSettings::default(),
         gateway_endpoints: vec![
             GatewayEndpointSettings {
@@ -1715,6 +1720,7 @@ fn resolved_gateway_endpoints_use_the_validated_listener_addresses() {
     let settings = ServerSettings {
         server: ListenerSettings {
             listen: "127.0.0.1:50051".into(),
+            ..Default::default()
         },
         tracker: v1::IssueTrackerRunnerSettings::default(),
         maintenance: MaintenanceSettings::default(),
@@ -1768,6 +1774,7 @@ fn gateway_endpoint_settings_reject_invalid_or_reused_listener_address() {
     let mut settings = ServerSettings {
         server: ListenerSettings {
             listen: "127.0.0.1:50051".into(),
+            ..Default::default()
         },
         tracker: v1::IssueTrackerRunnerSettings::default(),
         maintenance: MaintenanceSettings::default(),
@@ -1812,6 +1819,29 @@ fn gateway_endpoint_settings_reject_invalid_or_reused_listener_address() {
             .unwrap_err()
             .contains("duplicate listener address")
     );
+}
+
+#[test]
+fn gateway_endpoints_require_manager_settings() {
+    let mut settings = ServerSettings {
+        server: ListenerSettings::default(),
+        tracker: v1::IssueTrackerRunnerSettings::default(),
+        maintenance: MaintenanceSettings::default(),
+        gateway_endpoints: vec![GatewayEndpointSettings {
+            gateway_id: "gateway-a".into(),
+            control_listen: "127.0.0.1:50052".into(),
+            worker_listen: "127.0.0.1:50053".into(),
+        }],
+    };
+    assert!(
+        settings
+            .validate()
+            .unwrap_err()
+            .contains("gateway_endpoints require tracker.manager_settings")
+    );
+
+    settings.tracker.manager_settings = Some(Default::default());
+    assert!(settings.validate().is_ok());
 }
 
 #[tokio::test]
@@ -3811,6 +3841,183 @@ async fn manager_consumer_updates_issue_with_revision_and_mask_validation() {
 }
 
 #[tokio::test]
+async fn a_human_import_without_evidence_waits_for_confirmation_before_it_is_ready() {
+    use crate::proto_types::rpc_v1::manager_consumer_service_server::ManagerConsumerService;
+
+    let root = TempDir::new().unwrap();
+    let mut configured = settings(&root);
+    configured.tracker.manager_settings = Some(manager_settings());
+    let server = GrpcServer::new(IssueTrackerApplication::open(configured).await.unwrap());
+    let identity = server.app.manager_store_context().await.unwrap();
+    let context = |method: &str, issue_id: &str, key: &str, actor_kind: v1::ActorKind| {
+        manager_v1::ManagerWriteContext {
+            method: method.into(),
+            target: format!("issue:{issue_id}"),
+            schema_fingerprint: identity.schema_fingerprint.clone(),
+            idempotency_key: key.into(),
+            actor_audit: Some(manager_v1::ActorAudit {
+                actor_id: "operator".into(),
+                actor_kind: actor_kind as i32,
+                reason: Some("imported from another tracker".into()),
+                ..Default::default()
+            }),
+            correlation_id: format!("import-test-{key}"),
+            data_root_id: identity.data_root_id.clone(),
+            contract_fingerprint: identity.contract_fingerprint.clone(),
+        }
+    };
+    let create =
+        |issue_id: &str, key: &str, actor_kind: v1::ActorKind| manager_v1::CreateIssueArgs {
+            context: Some(context("manager_create_issue", issue_id, key, actor_kind)),
+            issue_id: issue_id.into(),
+            issue: Some(v1::IssueDraft {
+                title: "imported ticket".into(),
+                kind: v1::IssueKind::Task as i32,
+                priority: v1::IssuePriority::P2 as i32,
+                creation_basis: v1::CreationBasis::Imported as i32,
+                confirmation_status: v1::ConfirmationStatus::Unreviewed as i32,
+                initial_state: v1::IssueState::Open as i32,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+    // Neither policy makes an Issue without evidence work before it is confirmed:
+    // the one that takes unreviewed Issues takes only auto-registered ones with evidence.
+    let policies = [
+        (
+            "gateway-reviewed",
+            manager_v1::WorkEligibilityMode::ReviewedOnly,
+        ),
+        (
+            "gateway-auto",
+            manager_v1::WorkEligibilityMode::IncludeAutoRegistered,
+        ),
+    ];
+    for (gateway, mode) in policies {
+        server
+            .app
+            .manager
+            .as_ref()
+            .expect("manager is configured")
+            .lock()
+            .await
+            .storage_mut()
+            .repository()
+            .register_gateway_policy(
+                gateway,
+                gateway,
+                &format!("{gateway}-registration"),
+                &manager_v1::WorkEligibilityPolicy { mode: mode as i32 },
+            )
+            .unwrap();
+    }
+    let ready_ids = async |gateway: &str| {
+        let result: manager_v1::ListIssuesWithSyncResult = server
+            .app
+            .dispatch_gateway_ready_list(gateway, manager_v1::ListIssuesWithSyncArgs::default())
+            .await
+            .unwrap();
+        match result.outcome.expect("ready outcome") {
+            manager_v1::list_issues_with_sync_result::Outcome::Success(page) => page
+                .issues
+                .into_iter()
+                .filter_map(|item| item.issue.map(|issue| issue.issue_id))
+                .collect::<Vec<_>>(),
+            manager_v1::list_issues_with_sync_result::Outcome::Error(error) => {
+                panic!("ready list failed: {error:?}")
+            }
+        }
+    };
+
+    // An agent's import has no person's word for it: without evidence it is refused.
+    let agent_issue = uuid::Uuid::new_v4();
+    let refused = ManagerConsumerService::create_issue(
+        &server,
+        Request::new(create(
+            &agent_issue.to_string(),
+            "import-by-agent",
+            v1::ActorKind::InternalAgent,
+        )),
+    )
+    .await
+    .unwrap()
+    .into_inner();
+    assert!(
+        matches!(
+            refused.outcome,
+            Some(manager_v1::create_issue_result::Outcome::Error(_))
+        ),
+        "{refused:?}"
+    );
+    assert!(server.app.core.tracker().get(agent_issue).await.is_err());
+
+    // The operator's import is created, unreviewed, and runs only once confirmed.
+    let issue_uuid = uuid::Uuid::new_v4();
+    let issue_id = issue_uuid.to_string();
+    let created = ManagerConsumerService::create_issue(
+        &server,
+        Request::new(create(
+            &issue_id,
+            "import-by-operator",
+            v1::ActorKind::Human,
+        )),
+    )
+    .await
+    .unwrap()
+    .into_inner();
+    assert!(
+        matches!(
+            created.outcome,
+            Some(manager_v1::create_issue_result::Outcome::Success(_))
+        ),
+        "{created:?}"
+    );
+    let issue = server.app.core.tracker().get(issue_uuid).await.unwrap();
+    for (gateway, _) in policies {
+        assert!(
+            !ready_ids(gateway).await.contains(&issue_id),
+            "{gateway} took an unconfirmed import"
+        );
+    }
+
+    let confirmed = ManagerConsumerService::update_issue(
+        &server,
+        Request::new(manager_v1::UpdateIssueArgs {
+            context: Some(context(
+                "manager_update_issue",
+                &issue_id,
+                "confirm-import",
+                v1::ActorKind::Human,
+            )),
+            issue_id: issue_id.clone(),
+            expected_revision: Some(issue.revision),
+            update_mask: vec![manager_v1::ManagerIssueField::ConfirmationStatus as i32],
+            patch: Some(manager_v1::ManagerIssuePatch {
+                confirmation_status: Some(v1::ConfirmationStatus::Confirmed as i32),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap()
+    .into_inner();
+    assert!(
+        matches!(
+            confirmed.outcome,
+            Some(manager_v1::update_issue_result::Outcome::Success(_))
+        ),
+        "{confirmed:?}"
+    );
+    for (gateway, _) in policies {
+        assert!(
+            ready_ids(gateway).await.contains(&issue_id),
+            "{gateway} did not take the confirmed import"
+        );
+    }
+}
+
+#[tokio::test]
 async fn primary_consumer_applies_administrative_cancellation() {
     use crate::proto_types::rpc_v1::manager_consumer_service_server::ManagerConsumerService;
 
@@ -5699,6 +5906,7 @@ fn public_rpc_services_expose_exactly_the_allowed_methods() {
             "Release",
             "Transition",
             "CompleteExecutionToAwaitingReview",
+            "BlockForInput",
         ],
     );
 }
@@ -5839,6 +6047,7 @@ async fn worker_listener_exposes_only_v1_gateway_reflection() {
             "Release",
             "Transition",
             "CompleteExecutionToAwaitingReview",
+            "BlockForInput",
         ])
     );
     assert!(
@@ -6931,7 +7140,7 @@ async fn primary_and_worker_listeners_enforce_their_rpc_allowlists() {
             .code(),
         Code::Unimplemented
     );
-    let mut canonical_issue_service = CanonicalIssueServiceClient::new(primary_channel);
+    let mut canonical_issue_service = CanonicalIssueServiceClient::new(primary_channel.clone());
     assert_eq!(
         canonical_issue_service
             .create_issue(manager_v1::CreateIssueArgs::default())
@@ -6945,6 +7154,14 @@ async fn primary_and_worker_listeners_enforce_their_rpc_allowlists() {
             .update_issue(manager_v1::UpdateIssueArgs::default())
             .await
             .expect_err("primary must not expose CanonicalIssueService UpdateIssue")
+            .code(),
+        Code::Unimplemented
+    );
+    assert_eq!(
+        IssueGatewayClient::new(primary_channel)
+            .block_for_input(rpc_v1::IssueGatewayBlockForInputRequest::default())
+            .await
+            .expect_err("primary must not expose IssueGateway BlockForInput")
             .code(),
         Code::Unimplemented
     );
@@ -6974,6 +7191,11 @@ async fn primary_and_worker_listeners_enforce_their_rpc_allowlists() {
     assert_route_is_available(
         gateway
             .transition(rpc_v1::IssueGatewayTransitionRequest::default())
+            .await,
+    );
+    assert_route_is_available(
+        gateway
+            .block_for_input(rpc_v1::IssueGatewayBlockForInputRequest::default())
             .await,
     );
 
@@ -7969,3 +8191,6 @@ async fn primary_admin_action_records_actor_session_and_correlation_in_history()
     );
     assert_eq!(entry.correlation_id, "admin-audit-correlation");
 }
+
+#[path = "server_tests_human_input.rs"]
+mod human_input;

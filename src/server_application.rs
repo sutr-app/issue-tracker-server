@@ -7,14 +7,7 @@ mod provenance;
 
 impl IssueTrackerApplication {
     pub(crate) async fn open(mut settings: ServerSettings) -> Result<Self, String> {
-        normalize_runner_settings(&mut settings.tracker)?;
-        let config = validate_runner_settings(&settings.tracker)?;
-        let manager_config = settings
-            .tracker
-            .manager_settings
-            .as_ref()
-            .map(|value| manager::manager_config_for_tracker(value, config.data_root()))
-            .transpose()?;
+        let (config, manager_config) = settings.prepare_runtime()?;
         // Validate both persisted roots before either store is opened
         // read-write. This prevents an incompatible Manager root from
         // initializing Tracker metadata as a side effect of startup.
@@ -89,6 +82,9 @@ impl IssueTrackerApplication {
         R: Message + Default,
     {
         let manager = self.manager.as_ref().ok_or("manager is not configured")?;
+        if let Some(rejection) = reject_primary_human_input_fields(method, &request) {
+            return R::decode(rejection.as_slice()).map_err(|error| error.to_string());
+        }
         let response = match method {
             "manager_resolve_candidate" => {
                 let args =
@@ -2213,4 +2209,22 @@ impl IssueTrackerApplication {
                 .map_err(|error| error.to_string())
         }
     }
+}
+
+/// Returns a typed rejection before admission for human-input fields the
+/// primary listener must never apply (see `primary_transition_rejection`).
+fn reject_primary_human_input_fields<A: Message>(method: &str, request: &A) -> Option<Vec<u8>> {
+    if method != "manager_transition_issue" {
+        return None;
+    }
+    let args = manager_v1::TransitionIssueArgs::decode(request.encode_to_vec().as_slice()).ok()?;
+    let message = manager::backend_dispatch::primary_transition_rejection(&args)?;
+    Some(manager::manager_error_result(
+        method,
+        manager::gateway::manager_error(
+            manager_v1::ManagerErrorCode::ManagerInvalidArgument,
+            message,
+            false,
+        ),
+    ))
 }

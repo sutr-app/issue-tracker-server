@@ -948,33 +948,61 @@ fn durable_create_preserves_source_evidence_without_canonical_issue() {
     );
 }
 
-#[test]
-fn durable_create_allows_an_unreviewed_human_explicit_issue_without_source_evidence() {
+fn create_without_evidence(
+    creation_basis: v1::CreationBasis,
+    actor_kind: v1::ActorKind,
+    confirmation: v1::ConfirmationStatus,
+) -> Vec<u8> {
     let mut context = manager_context("manager_create_issue", "issue:create");
     context.actor_audit = Some(pb::ActorAudit {
-        actor_id: "human-1".into(),
-        actor_kind: v1::ActorKind::Human as i32,
+        actor_id: "operator".into(),
+        actor_kind: actor_kind as i32,
         ..Default::default()
     });
-    let create = pb::CreateIssueArgs {
+    pb::CreateIssueArgs {
         context: Some(context),
         issue_id: "create".into(),
         issue: Some(v1::IssueDraft {
-            title: "manually recorded".into(),
+            title: "created without evidence".into(),
             kind: v1::IssueKind::Task as i32,
             priority: v1::IssuePriority::P2 as i32,
-            creation_basis: v1::CreationBasis::Explicit as i32,
-            confirmation_status: v1::ConfirmationStatus::Unreviewed as i32,
+            creation_basis: creation_basis as i32,
+            confirmation_status: confirmation as i32,
             ..Default::default()
         }),
         ..Default::default()
     }
-    .encode_to_vec();
+    .encode_to_vec()
+}
 
-    let durable = durable_request_from_manager("manager_create_issue", &create)
-        .expect("human explicit create should be restart safe");
-    validate_durable_request_snapshot("manager_create_issue", &durable)
-        .expect("durable snapshot should retain the same admission rule");
+#[test]
+fn durable_create_allows_a_human_issue_without_source_evidence() {
+    // A person filing an Issue, or importing one, vouches for it in place of the evidence.
+    for basis in [v1::CreationBasis::Explicit, v1::CreationBasis::Imported] {
+        for confirmation in [
+            v1::ConfirmationStatus::Unreviewed,
+            v1::ConfirmationStatus::Confirmed,
+        ] {
+            let create = create_without_evidence(basis, v1::ActorKind::Human, confirmation);
+            let durable = durable_request_from_manager("manager_create_issue", &create)
+                .expect("a human create should be restart safe");
+            validate_durable_request_snapshot("manager_create_issue", &durable)
+                .expect("durable snapshot should retain the same admission rule");
+        }
+    }
+}
+
+#[test]
+fn durable_create_refuses_an_agent_import_without_source_evidence() {
+    let create = create_without_evidence(
+        v1::CreationBasis::Imported,
+        v1::ActorKind::InternalAgent,
+        v1::ConfirmationStatus::Unreviewed,
+    );
+    assert!(matches!(
+        durable_request_from_manager("manager_create_issue", &create),
+        Err(SouthboundError::NotSent(reason)) if reason.contains("structurally invalid")
+    ));
 }
 
 #[test]
@@ -1888,4 +1916,127 @@ fn admin_actor_identity_treats_blank_correlation_as_absent() {
     };
     let identity = admin_actor_identity(&context, "operation-1").unwrap();
     assert_eq!(identity.correlation_id(), Some("operation-1"));
+}
+
+fn human_input_question() -> v1::HumanInputQuestion {
+    v1::HumanInputQuestion {
+        kind: v1::HumanInputQuestionKind::NeedsClarification as i32,
+        summary: "which API version?".into(),
+        detail: None,
+        run_id: Some("run-1".into()),
+    }
+}
+
+#[test]
+fn a_human_input_question_routes_like_awaiting_review_evidence() {
+    let question = pb::TransitionIssueArgs {
+        context: Some(manager_context("manager_transition_issue", "issue:wait")),
+        issue_id: "wait".into(),
+        expected_revision: Some(1),
+        target_state: v1::IssueState::Blocked as i32,
+        lease_handle: Some(b"ephemeral".to_vec()),
+        claim_revision: Some(1),
+        human_input_question: Some(human_input_question()),
+        ..Default::default()
+    };
+    let payload = question.encode_to_vec();
+    assert!(crate::manager::requires_capability_dispatch(
+        "manager_transition_issue",
+        &payload
+    ));
+    let without_handle = pb::TransitionIssueArgs {
+        lease_handle: None,
+        ..question.clone()
+    };
+    assert!(
+        crate::manager::requires_capability_dispatch(
+            "manager_transition_issue",
+            &without_handle.encode_to_vec()
+        ),
+        "a question never falls back to the durable primary path"
+    );
+
+    let redacted = pb::TransitionIssueArgs::decode(
+        redacted_capability_request("manager_transition_issue", &payload)
+            .expect("question request is redacted")
+            .as_slice(),
+    )
+    .unwrap();
+    assert_eq!(redacted.lease_handle, None);
+    assert_eq!(redacted.human_input_question, question.human_input_question);
+
+    let wrong_target = pb::TransitionIssueArgs {
+        target_state: v1::IssueState::Open as i32,
+        ..question.clone()
+    };
+    assert!(
+        redacted_capability_request("manager_transition_issue", &wrong_target.encode_to_vec())
+            .is_err()
+    );
+    let both = pb::TransitionIssueArgs {
+        awaiting_review: Some(crate::tracker::tests::awaiting_review_completion("run-1")),
+        ..question.clone()
+    };
+    assert!(
+        redacted_capability_request("manager_transition_issue", &both.encode_to_vec()).is_err()
+    );
+
+    let unclaimed = pb::TransitionIssueArgs {
+        lease_handle: None,
+        ..question
+    };
+    assert!(matches!(
+        durable_request_from_manager("manager_transition_issue", &unclaimed.encode_to_vec()),
+        Err(SouthboundError::NotSent(reason)) if reason.contains("human input question")
+    ));
+}
+
+#[test]
+fn a_human_input_answer_survives_the_durable_envelope() {
+    let answer = v1::HumanInputAnswer {
+        summary: Some("use v2".into()),
+        detail: Some("details".into()),
+    };
+    let args = pb::TransitionIssueArgs {
+        context: Some(manager_context("manager_transition_issue", "issue:wait")),
+        issue_id: "wait".into(),
+        expected_revision: Some(2),
+        target_state: v1::IssueState::Open as i32,
+        human_input_answer: Some(answer.clone()),
+        ..Default::default()
+    };
+    let payload = args.encode_to_vec();
+    assert!(!crate::manager::requires_capability_dispatch(
+        "manager_transition_issue",
+        &payload
+    ));
+    let durable = durable_request_from_manager("manager_transition_issue", &payload)
+        .expect("answer request is durable");
+    validate_durable_request_snapshot("manager_transition_issue", &durable).unwrap();
+    let envelope = DurableBackendRequest::decode(durable.as_slice()).unwrap();
+    assert_eq!(
+        envelope.transition_issue.unwrap().human_input_answer,
+        Some(answer)
+    );
+}
+
+#[test]
+fn a_capability_transition_never_drops_a_human_input_answer() {
+    let args = pb::TransitionIssueArgs {
+        context: Some(manager_context("manager_transition_issue", "issue:held")),
+        issue_id: "held".into(),
+        expected_revision: Some(3),
+        target_state: v1::IssueState::Open as i32,
+        lease_handle: Some(b"ephemeral".to_vec()),
+        claim_revision: Some(3),
+        human_input_answer: Some(v1::HumanInputAnswer {
+            summary: Some("answer".into()),
+            detail: None,
+        }),
+        ..Default::default()
+    };
+    assert!(matches!(
+        redacted_capability_request("manager_transition_issue", &args.encode_to_vec()),
+        Err(SouthboundError::NotSent(reason)) if reason.contains("human input answer")
+    ));
 }

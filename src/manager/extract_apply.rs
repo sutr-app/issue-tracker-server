@@ -2,10 +2,10 @@ use super::candidates::{CandidateStore, metadata_value};
 use super::extract_eval::{fingerprint, is_lexical_duplicate};
 use super::extraction::ExtractionRunStore;
 use super::source_labels::{replace_manager_metadata, snapshot_for_extraction};
+use crate::digest::sha256_id;
 use crate::proto_types::manager_v1 as pb;
 use prost::Message;
 use serde_json::json;
-use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 
 #[cfg(test)]
@@ -873,10 +873,7 @@ fn canonical_request_digest(
     policy: &pb::ExtractionPolicy,
     snapshot_digest: &str,
 ) -> String {
-    format!(
-        "sha256:{:x}",
-        Sha256::digest(canonical_request_envelope(request, policy, snapshot_digest))
-    )
+    sha256_id(canonical_request_envelope(request, policy, snapshot_digest))
 }
 
 fn canonical_request_envelope(
@@ -1052,11 +1049,11 @@ fn append_envelope_bytes(envelope: &mut Vec<u8>, name: &str, value: &[u8]) {
 }
 
 fn digest_proto(message: &impl Message) -> String {
-    format!("sha256:{:x}", Sha256::digest(message.encode_to_vec()))
+    sha256_id(message.encode_to_vec())
 }
 
 fn digest_json(value: &serde_json::Value) -> String {
-    format!("sha256:{:x}", Sha256::digest(value.to_string().as_bytes()))
+    sha256_id(value.to_string())
 }
 
 fn adopted_inputs<'a>(

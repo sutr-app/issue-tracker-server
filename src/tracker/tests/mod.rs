@@ -1,7 +1,17 @@
+mod human_input;
 mod tracker_behavior;
 mod tracker_recovery;
 
 use crate::v1;
+
+#[test]
+fn reported_taskchampion_version_is_the_pinned_workspace_dependency() {
+    let manifest: toml::Table = toml::from_str(include_str!("../../../Cargo.toml")).unwrap();
+    let pinned = manifest["workspace"]["dependencies"]["taskchampion"]["version"]
+        .as_str()
+        .unwrap();
+    assert_eq!(pinned, format!("={}", super::TASKCHAMPION_VERSION));
+}
 
 pub(crate) fn verified_completion_report(
     summary: &str,

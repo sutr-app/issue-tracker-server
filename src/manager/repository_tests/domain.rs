@@ -356,3 +356,74 @@ fn resolve_create_issue_persists_normalized_candidate_state_in_the_backend_reque
         })
     );
 }
+
+fn creation_request(
+    creation_basis: v1::CreationBasis,
+    confirmation_status: v1::ConfirmationStatus,
+) -> DurableCreateIssueRequest {
+    DurableCreateIssueRequest {
+        issue_id: "created".into(),
+        issue: Some(v1::IssueDraft {
+            title: "created without evidence".into(),
+            kind: v1::IssueKind::Task as i32,
+            priority: v1::IssuePriority::P2 as i32,
+            creation_basis: creation_basis as i32,
+            confirmation_status: confirmation_status as i32,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+fn actor(kind: v1::ActorKind) -> pb::ActorAudit {
+    pb::ActorAudit {
+        actor_id: "operator".into(),
+        actor_kind: kind as i32,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_human_may_import_or_file_an_issue_without_evidence() {
+    let human = actor(v1::ActorKind::Human);
+    for basis in [v1::CreationBasis::Explicit, v1::CreationBasis::Imported] {
+        for confirmation in [
+            v1::ConfirmationStatus::Unreviewed,
+            v1::ConfirmationStatus::Confirmed,
+        ] {
+            validate_issue_creation_request(&creation_request(basis, confirmation), Some(&human))
+                .unwrap_or_else(|error| panic!("{basis:?} {confirmation:?}: {error:?}"));
+        }
+    }
+}
+
+#[test]
+fn an_agent_import_without_evidence_is_refused() {
+    let request = creation_request(
+        v1::CreationBasis::Imported,
+        v1::ConfirmationStatus::Unreviewed,
+    );
+    for audit in [Some(actor(v1::ActorKind::InternalAgent)), None] {
+        let error = validate_issue_creation_request(&request, audit.as_ref())
+            .expect_err("an import without a person's word needs evidence");
+        assert!(
+            error.message.contains("source evidence is required"),
+            "{error:?}"
+        );
+    }
+}
+
+#[test]
+fn an_auto_detected_issue_still_needs_proof_even_from_a_human() {
+    let human = actor(v1::ActorKind::Human);
+    let request = creation_request(
+        v1::CreationBasis::AutoDetected,
+        v1::ConfirmationStatus::Unreviewed,
+    );
+    let error = validate_issue_creation_request(&request, Some(&human))
+        .expect_err("an auto-detected issue needs its detection proof");
+    assert!(
+        error.message.contains("strong detection proof"),
+        "{error:?}"
+    );
+}

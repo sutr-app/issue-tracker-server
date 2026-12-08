@@ -153,6 +153,8 @@ pub(crate) struct DurableTransitionIssueRequest {
         tags = "6, 7"
     )]
     pub terminal_report: Option<durable_transition_issue_request::TerminalReport>,
+    #[prost(message, optional, tag = "8")]
+    pub human_input_answer: Option<v1::HumanInputAnswer>,
 }
 
 pub(crate) mod durable_transition_issue_request {
@@ -286,6 +288,11 @@ pub(crate) fn durable_request_from_manager(
                     "transition issue lease handle cannot cross the durable manager boundary",
                 ));
             }
+            if args.human_input_question.is_some() {
+                return Err(SouthboundError::not_sent(
+                    "a human input question cannot cross the durable manager boundary",
+                ));
+            }
             DurableBackendRequest {
                 method: method.into(),
                 context: durable_context(args.context),
@@ -306,6 +313,7 @@ pub(crate) fn durable_request_from_manager(
                             durable_transition_issue_request::TerminalReport::Cancellation(value)
                         }
                     }),
+                    human_input_answer: args.human_input_answer,
                 }),
                 ..Default::default()
             }
@@ -482,10 +490,16 @@ pub(crate) fn redacted_capability_request(
             let mut args = pb::TransitionIssueArgs::decode(payload).map_err(|error| {
                 SouthboundError::not_sent(format!("transition_issue decode: {error}"))
             })?;
-            if args.awaiting_review.is_some() {
-                if args.target_state != v1::IssueState::AwaitingReview as i32 {
+            if args.human_input_answer.is_some() {
+                // A human-input wait holds no claim, so an answer never
+                // travels with a lease capability; dropping it here would
+                // silently lose the human's decision.
+                return Err(SouthboundError::not_sent(ANSWER_WITH_LEASE_ERROR));
+            }
+            if let Some(target_state) = dedicated_transition_target(&args)? {
+                if args.target_state != target_state as i32 {
                     return Err(SouthboundError::not_sent(
-                        "awaiting-review evidence requires the dedicated target state",
+                        "dedicated transition evidence requires its target state",
                     ));
                 }
                 if args.lease_handle.as_ref().is_some_and(Vec::is_empty) {
@@ -507,6 +521,48 @@ pub(crate) fn redacted_capability_request(
         _ => Err(SouthboundError::not_sent(
             "method is not an ephemeral lease capability",
         )),
+    }
+}
+
+/// True when the request carries a Gateway-only transition field, so it must
+/// take the capability path and its marker is replayable.
+pub(crate) fn has_dedicated_transition_evidence(args: &pb::TransitionIssueArgs) -> bool {
+    args.awaiting_review.is_some() || args.human_input_question.is_some()
+}
+
+/// Message shared by every layer that rejects an answer sent with a lease
+/// capability; a human-input wait holds no claim.
+pub(crate) const ANSWER_WITH_LEASE_ERROR: &str =
+    "a human input answer cannot accompany a lease capability";
+
+/// Rejection reason for human-input fields the primary listener must never
+/// apply. Only the bound Gateway may enter a wait, because it releases a claim
+/// the primary cannot prove it owns.
+pub(crate) fn primary_transition_rejection(args: &pb::TransitionIssueArgs) -> Option<&'static str> {
+    if args.human_input_question.is_some() {
+        Some("human input questions are accepted only from a gateway worker")
+    } else if args.human_input_answer.is_some() && args.lease_handle.is_some() {
+        Some(ANSWER_WITH_LEASE_ERROR)
+    } else {
+        None
+    }
+}
+
+/// Target state of a Gateway-only transition, identified by the dedicated
+/// field it carries. Such requests never use the generic transition path.
+fn dedicated_transition_target(
+    args: &pb::TransitionIssueArgs,
+) -> Result<Option<v1::IssueState>, SouthboundError> {
+    match (
+        args.awaiting_review.is_some(),
+        args.human_input_question.is_some(),
+    ) {
+        (true, true) => Err(SouthboundError::not_sent(
+            "a transition carries at most one dedicated evidence field",
+        )),
+        (true, false) => Ok(Some(v1::IssueState::AwaitingReview)),
+        (false, true) => Ok(Some(v1::IssueState::Blocked)),
+        (false, false) => Ok(None),
     }
 }
 
@@ -556,16 +612,13 @@ pub(crate) fn validate_durable_request_snapshot(
                 .issue
                 .as_ref()
                 .ok_or_else(|| SouthboundError::not_sent("durable create draft is missing"))?;
-            let source_evidence_present = !issue.source_evidence.is_empty();
-            let human_explicit_without_evidence = issue.creation_basis
-                == v1::CreationBasis::Explicit as i32
-                && context
-                    .actor_audit
-                    .as_ref()
-                    .is_some_and(|audit| audit.actor_kind == v1::ActorKind::Human as i32);
+            let evidence_optional = super::validation::may_create_without_evidence(
+                issue.creation_basis,
+                context.actor_audit.as_ref(),
+            );
             if create.issue_id.trim().is_empty()
                 || issue.title.trim().is_empty()
-                || (!human_explicit_without_evidence && !source_evidence_present)
+                || (!evidence_optional && issue.source_evidence.is_empty())
             {
                 return Err(SouthboundError::not_sent(
                     "durable create request is structurally invalid",
@@ -950,8 +1003,15 @@ impl TaskChampionV1Dispatcher for TrackerV1Dispatcher {
                         "transition_issue capability decode: {error}"
                     ))
                 })?;
-            if args.awaiting_review.is_some() {
-                return self.dispatch_awaiting_review(request, args).await;
+            if let Some(completion) = args.awaiting_review.as_ref() {
+                return self
+                    .dispatch_awaiting_review(request, &args, completion)
+                    .await;
+            }
+            if let Some(question) = args.human_input_question.as_ref() {
+                return self
+                    .dispatch_block_for_input(request, &args, question)
+                    .await;
             }
             translate_capability_transition(request, args)?
         } else {
@@ -964,28 +1024,36 @@ impl TaskChampionV1Dispatcher for TrackerV1Dispatcher {
     }
 }
 
+struct DedicatedTransition<'a> {
+    downstream_operation_id: &'a str,
+    issue_id: uuid::Uuid,
+    expected_revision: u64,
+    call_context: crate::tracker::config::CallContext,
+}
+
+fn business_error(error: TrackerError) -> SouthboundError {
+    SouthboundError::typed_business(crate::tracker::error_response::tracker_error(error))
+}
+
 impl TrackerV1Dispatcher {
-    async fn dispatch_awaiting_review(
-        &self,
-        request: &BackendDispatchRequest,
-        args: pb::TransitionIssueArgs,
-    ) -> Result<SouthboundResponse, SouthboundError> {
-        let business = |error: TrackerError| {
-            SouthboundError::typed_business(crate::tracker::error_response::tracker_error(error))
-        };
+    /// Decodes the inputs shared by the Gateway-only transitions that bypass
+    /// the generic v1 handler and call a dedicated Tracker method.
+    fn dedicated_transition<'a>(
+        request: &'a BackendDispatchRequest,
+        args: &pb::TransitionIssueArgs,
+        target_state: v1::IssueState,
+    ) -> Result<DedicatedTransition<'a>, SouthboundError> {
         let downstream_operation_id = required_downstream_operation_id(request)?;
-        if args.target_state != v1::IssueState::AwaitingReview as i32 {
-            return Err(business(TrackerError::InvalidState(
-                "awaiting-review evidence requires the dedicated target state".into(),
+        if args.target_state != target_state as i32 {
+            return Err(business_error(TrackerError::InvalidState(
+                "dedicated transition evidence requires its target state".into(),
             )));
         }
-        let completion = args.awaiting_review.ok_or_else(|| {
-            SouthboundError::not_sent("awaiting-review completion evidence is missing")
+        let issue_id = uuid::Uuid::parse_str(&args.issue_id).map_err(|_| {
+            business_error(TrackerError::InvalidState("issue ID is invalid".into()))
         })?;
-        let issue_id = uuid::Uuid::parse_str(&args.issue_id)
-            .map_err(|_| business(TrackerError::InvalidState("issue ID is invalid".into())))?;
         let expected_revision = args.expected_revision.ok_or_else(|| {
-            business(TrackerError::InvalidState(
+            business_error(TrackerError::InvalidState(
                 "expected revision is required".into(),
             ))
         })?;
@@ -994,42 +1062,92 @@ impl TrackerV1Dispatcher {
             args.context.as_ref(),
             downstream_operation_id,
         )?;
-        let call_context =
-            crate::tracker::conversion::call_context(Some(&write_context)).map_err(business)?;
-        let lease_handle = args
-            .lease_handle
+        let call_context = crate::tracker::conversion::call_context(Some(&write_context))
+            .map_err(business_error)?;
+        Ok(DedicatedTransition {
+            downstream_operation_id,
+            issue_id,
+            expected_revision,
+            call_context,
+        })
+    }
+
+    fn lease_handle(args: &pb::TransitionIssueArgs) -> Result<Option<&str>, SouthboundError> {
+        args.lease_handle
             .as_deref()
             .map(std::str::from_utf8)
             .transpose()
             .map_err(|_| {
-                business(TrackerError::InvalidState(
+                business_error(TrackerError::InvalidState(
                     "lease capability encoding is invalid".into(),
                 ))
-            })?;
-        self.tracker
-            .complete_execution_to_awaiting_review(
-                issue_id,
-                expected_revision,
-                downstream_operation_id,
-                lease_handle,
-                args.claim_revision,
-                &call_context.actor,
-                call_context.session_id.as_deref(),
-                &call_context.correlation_id,
-                &completion,
-            )
-            .await
-            .map_err(business)?;
+            })
+    }
+
+    /// The immutable marker, not a later read of the mutable Issue, is the
+    /// receipt of a committed dedicated transition.
+    async fn committed_marker(
+        &self,
+        downstream_operation_id: &str,
+    ) -> Result<SouthboundResponse, SouthboundError> {
         let marker = self
             .tracker
             .get_operation_record(downstream_operation_id)
             .await
             .map_err(|error| {
                 SouthboundError::delivery_unknown(format!(
-                    "awaiting-review marker lookup failed: {error}"
+                    "dedicated transition marker lookup failed: {error}"
                 ))
             })?;
         Ok(SouthboundResponse::committed(marker, Vec::new()))
+    }
+
+    async fn dispatch_awaiting_review(
+        &self,
+        request: &BackendDispatchRequest,
+        args: &pb::TransitionIssueArgs,
+        completion: &v1::AwaitingReviewCompletion,
+    ) -> Result<SouthboundResponse, SouthboundError> {
+        let input = Self::dedicated_transition(request, args, v1::IssueState::AwaitingReview)?;
+        self.tracker
+            .complete_execution_to_awaiting_review(
+                input.issue_id,
+                input.expected_revision,
+                input.downstream_operation_id,
+                Self::lease_handle(args)?,
+                args.claim_revision,
+                &input.call_context.actor,
+                input.call_context.session_id.as_deref(),
+                &input.call_context.correlation_id,
+                completion,
+            )
+            .await
+            .map_err(business_error)?;
+        self.committed_marker(input.downstream_operation_id).await
+    }
+
+    async fn dispatch_block_for_input(
+        &self,
+        request: &BackendDispatchRequest,
+        args: &pb::TransitionIssueArgs,
+        question: &v1::HumanInputQuestion,
+    ) -> Result<SouthboundResponse, SouthboundError> {
+        let input = Self::dedicated_transition(request, args, v1::IssueState::Blocked)?;
+        self.tracker
+            .block_issue_for_input(
+                input.issue_id,
+                input.expected_revision,
+                input.downstream_operation_id,
+                Self::lease_handle(args)?,
+                args.claim_revision,
+                &input.call_context.actor,
+                input.call_context.session_id.as_deref(),
+                &input.call_context.correlation_id,
+                question,
+            )
+            .await
+            .map_err(business_error)?;
+        self.committed_marker(input.downstream_operation_id).await
     }
 
     /// Execute the private administrative request directly against the
@@ -1247,8 +1365,8 @@ fn translate_capability_request(
     }
 }
 
-/// Translate a non-awaiting-review transition capability. The caller has
-/// already decoded the payload to route awaiting-review evidence elsewhere.
+/// Translate a generic transition capability. The caller has already decoded
+/// the payload to route dedicated Gateway-only transitions elsewhere.
 fn translate_capability_transition(
     request: &BackendDispatchRequest,
     args: pb::TransitionIssueArgs,
@@ -1277,6 +1395,7 @@ fn translate_capability_transition(
             deferred_review_at: args.deferred_review_at.map(instant),
             claim_revision: args.claim_revision,
             terminal_report,
+            human_input_answer: None,
         }
         .encode_to_vec(),
     ))
@@ -1379,6 +1498,7 @@ fn translate_manager_request(
                     deferred_review_at: args.deferred_review_at.map(instant),
                     claim_revision: args.claim_revision,
                     terminal_report,
+                    human_input_answer: args.human_input_answer,
                 }
                 .encode_to_vec(),
             ))
